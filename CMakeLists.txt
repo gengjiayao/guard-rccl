@@ -176,7 +176,8 @@ execute_process(
   COMMAND         bash "-c" "cat ${ROCM_PATH}/.info/version"
   OUTPUT_VARIABLE rocm_version_string
 )
-string(REGEX MATCH "([0-9]+)\\.([0-9]+)\\.([0-9]+)" rocm_version_matches ${rocm_version_string})
+string(REGEX MATCH "([0-9]+)\\.([0-9]+)\\.([0-9]+)"
+       rocm_version_matches "${rocm_version_string}")
 if (rocm_version_matches)
     set(ROCM_MAJOR_VERSION ${CMAKE_MATCH_1})
     set(ROCM_MINOR_VERSION ${CMAKE_MATCH_2})
@@ -391,6 +392,7 @@ set(SRC_FILES
   src/init_nvtx.cc
   src/net.cc
   src/msccl.cc
+  src/flowcontrol.cc
   src/proxy.cc
   src/register.cc
   src/transport.cc
@@ -482,6 +484,7 @@ set(SRC_FILES
   src/include/p2p.h
   src/include/param.h
   src/include/profiler.h
+  src/include/flowcontrol.h
   src/include/proxy.h
   src/include/rccl_vars.h
   src/include/register.h

@@ -18,6 +18,8 @@
 #include "shm.h"
 #include "p2p.h"
 
+struct ncclRecvFlowControl;
+
 typedef enum : uint8_t {
   ncclPatternRing,
   ncclPatternRingTwice,
@@ -301,6 +303,9 @@ struct ncclProxyState {
 
   // Queue of expected responses from the proxy
   struct ncclExpectedProxyResponse* expectedResponses;
+
+  // Receiver-driven flow control for P2P NET operations.
+  struct ncclRecvFlowControl* recvFlowControl;
 };
 
 enum proxyConnectState {

@@ -15,6 +15,7 @@
 #define ENABLE_TIMER 0
 #include "timer.h"
 #include "transport.h"
+#include "flowcontrol.h"
 
 #include <sys/syscall.h>
 #include <assert.h>
@@ -1670,6 +1671,17 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
     proxyState->ncclCollNet = comm->ncclCollNet;
     memcpy(proxyState->buffSizes, comm->buffSizes, sizeof(comm->buffSizes));
 
+    if (ncclFlowControlEnabled()) {
+      proxyState->recvFlowControl = new ncclRecvFlowControl{};
+      double fallbackBandwidth =
+          25.0 * 1024.0 * 1024.0 * 1024.0 /
+          (double)(proxyState->tpLocalnRanks > 0 ? proxyState->tpLocalnRanks : 1);
+      NCCLCHECK(ncclFlowControlInit(proxyState->recvFlowControl,
+                                    proxyState->tpRank,
+                                    proxyState->tpLocalnRanks,
+                                    fallbackBandwidth));
+    }
+
     pthread_create(&comm->proxyState->thread, NULL, ncclProxyService, comm->proxyState);
     ncclSetThreadName(comm->proxyState->thread, "NCCL Service %2d", comm->cudaDev);
 
@@ -1737,6 +1749,10 @@ ncclResult_t ncclProxyDestroy(struct ncclComm* comm) {
   free(sharedProxyState->proxyOps);
   free(sharedProxyState->sharedDevMems);
   expectedProxyResponseFree(sharedProxyState);
+  if (sharedProxyState->recvFlowControl) {
+    ncclFlowControlDestroy(sharedProxyState->recvFlowControl);
+    delete sharedProxyState->recvFlowControl;
+  }
   free(sharedProxyState);
   return ncclSuccess;
 }
