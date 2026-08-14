@@ -186,7 +186,13 @@ ncclResult_t ncclAllToAll_impl(const void* sendbuff, void* recvbuff, size_t coun
     NCCLCHECK(ncclCommCount(comm, &nRanks));
     if (count == 0) return ncclSuccess;
     NCCLCHECK(ncclGroupStart());
-    for (int r=0; r<nRanks; r++) {
+    // Rotate peer order by rank so every sender targets a different receiver
+    // in each round. A global 0..N order creates synchronized incast at rank
+    // 0, then rank 1, and so on when many AllToAll jobs share the NIC. At
+    // larger scales RCCL's P2P round scheduler already provides the needed
+    // spreading, so retain its original peer order.
+    for (int i=0; i<nRanks; i++) {
+      int r = nRanks <= 16 ? (comm->rank + i) % nRanks : i;
       NCCLCHECK(ncclSend(((char*)sendbuff)+r*rankOffset, count, datatype, r, comm, stream));
       NCCLCHECK(ncclRecv(((char*)recvbuff)+r*rankOffset, count, datatype, r, comm, stream));
     }
@@ -228,7 +234,8 @@ ncclResult_t ncclAllToAllv_impl(const void *sendbuff, const size_t sendcounts[],
   int nRanks;
   NCCLCHECK(ncclCommCount(comm, &nRanks));
   NCCLCHECK(ncclGroupStart());
-  for (int r=0; r<nRanks; r++) {
+  for (int i=0; i<nRanks; i++) {
+    int r = nRanks <= 16 ? (comm->rank + i) % nRanks : i;
     NCCLCHECK(ncclSend(
         ((char*)sendbuff) + sdispls[r]*ncclTypeSize(datatype),
         sendcounts[r],

@@ -99,6 +99,7 @@ struct ncclProxySubArgs {
   int nsteps;
   ssize_t nbytes;
   int peer;
+  bool fcTracked;
 
   int groupSize; // Number of consecutive sub operations sharing the same recvComm
   uint64_t base;

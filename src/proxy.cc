@@ -375,6 +375,7 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   sub->nbytes = op->nbytes;
   sub->offset = 0;
   sub->peer = op->root;
+  sub->fcTracked = false;
   sub->reg = op->reg;
   sub->sendMhandle = op->sendMhandle;
   sub->recvMhandle = op->recvMhandle;

@@ -20,7 +20,8 @@
 
 enum ncclFcRateMsgType : uint16_t {
   NCCL_FC_RATE_UPDATE = 1,
-  NCCL_FC_FLOW_REMOVE = 2
+  NCCL_FC_FLOW_REMOVE = 2,
+  NCCL_FC_FLOW_BYPASS = 3
 };
 
 // Fixed-size message carried by the per-NET-connection TCP control stream.

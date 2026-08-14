@@ -8,6 +8,7 @@
 #include "debug.h"
 #include "param.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -21,8 +22,12 @@ NCCL_PARAM(RecvFlowControlQuotaMB, "RECV_FC_QUOTA_MB", 4);
 NCCL_PARAM(RecvFlowControlBdpBytes, "RECV_FC_BDP_BYTES", 0);
 NCCL_PARAM(RecvFlowControlProactiveRelease, "RECV_FC_PROACTIVE_RELEASE", 0);
 NCCL_PARAM(RecvFlowControlBaseRttUs, "RECV_FC_BASE_RTT_US", 22);
+NCCL_PARAM(RecvFlowControlRateHysteresisPct, "RECV_FC_RATE_HYSTERESIS_PCT", 2);
+NCCL_PARAM(RecvFlowControlQuotaRttMultiplier, "RECV_FC_QUOTA_RTT_MULTIPLIER", 8);
 
 static constexpr double kEwmaOldWeight = 0.125;
+static constexpr double kMinRateUpdateDelta = 16.0 * 1024.0 * 1024.0;
+static constexpr ssize_t kMaxAdaptiveQuota = 64 * 1024 * 1024;
 
 static inline uint64_t monotonicNs() {
   struct timespec now;
@@ -60,6 +65,50 @@ static int activeOnNetDev(const struct ncclRecvFlowControl* fc, int netDev) {
   return count;
 }
 
+static int activeSendersOnNetDev(const struct ncclRecvFlowControl* fc,
+                                 int netDev) {
+  int count = 0;
+  for (int i = 0; i < NCCL_FC_MAX_FLOWS; i++) {
+    const struct ncclFlowEntry* flow = &fc->flows[i];
+    if (flow->state != NCCL_FLOW_ACTIVE || flow->netDev != netDev) continue;
+    bool seen = false;
+    for (int j = 0; j < i; j++) {
+      const struct ncclFlowEntry* prior = &fc->flows[j];
+      if (prior->state == NCCL_FLOW_ACTIVE &&
+          prior->netDev == netDev &&
+          prior->senderRank == flow->senderRank) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) count++;
+  }
+  return count;
+}
+
+static int activeFlowsForSender(const struct ncclRecvFlowControl* fc,
+                                int netDev, int senderRank) {
+  int count = 0;
+  for (int i = 0; i < NCCL_FC_MAX_FLOWS; i++) {
+    const struct ncclFlowEntry* flow = &fc->flows[i];
+    if (flow->state == NCCL_FLOW_ACTIVE && flow->netDev == netDev &&
+        flow->senderRank == senderRank) {
+      count++;
+    }
+  }
+  return count;
+}
+
+static ssize_t quotaForRate(const struct ncclRecvFlowControl* fc,
+                            double rate) {
+  if (fc->quotaPerRound <= 0 || rate <= 0.0) return fc->quotaPerRound;
+  int64_t multiplier = ncclParamRecvFlowControlQuotaRttMultiplier();
+  if (multiplier < 1) multiplier = 1;
+  double adaptive = rate * fc->baseRttSec * (double)multiplier;
+  adaptive = std::min(adaptive, (double)kMaxAdaptiveQuota);
+  return std::max(fc->quotaPerRound, (ssize_t)adaptive);
+}
+
 static struct ncclFcRateMsg makeRateMessage(
     const struct ncclFlowEntry* flow, enum ncclFcRateMsgType type) {
   struct ncclFcRateMsg msg = {};
@@ -68,7 +117,9 @@ static struct ncclFcRateMsg makeRateMessage(
   msg.type = type;
   msg.opCount = flow->opCount;
   msg.authorizedRate =
-      type == NCCL_FC_RATE_UPDATE ? flow->authorizedRate : 0.0;
+      (type == NCCL_FC_RATE_UPDATE || type == NCCL_FC_FLOW_BYPASS)
+          ? flow->authorizedRate
+          : 0.0;
   msg.senderRank = flow->senderRank;
   msg.channelId = flow->channelId;
   return msg;
@@ -87,31 +138,49 @@ static void recalculateNetDev(struct ncclRecvFlowControl* fc, int netDev) {
   int active = activeOnNetDev(fc, netDev);
   if (active == 0) return;
 
-  double fairRate = bandwidthForNetDev(fc, netDev) / (double)active;
+  int senders = activeSendersOnNetDev(fc, netDev);
+  if (senders == 0) return;
+  double senderRate = bandwidthForNetDev(fc, netDev) / (double)senders;
+  int64_t hysteresisPct = ncclParamRecvFlowControlRateHysteresisPct();
+  if (hysteresisPct < 0) hysteresisPct = 0;
+
   for (int i = 0; i < NCCL_FC_MAX_FLOWS; i++) {
     struct ncclFlowEntry* flow = &fc->flows[i];
     if (flow->state != NCCL_FLOW_ACTIVE || flow->netDev != netDev) continue;
-    if (std::fabs(flow->authorizedRate - fairRate) > 0.5) {
+    int senderFlows = activeFlowsForSender(fc, netDev, flow->senderRank);
+    double fairRate = senderRate / (double)std::max(senderFlows, 1);
+    bool newlyActive = flow->authorizedRate < 0.0;
+    double updateDelta =
+        std::max(kMinRateUpdateDelta,
+                 std::fabs(fairRate) * (double)hysteresisPct / 100.0);
+    if (newlyActive ||
+        std::fabs(flow->authorizedRate - fairRate) > updateDelta) {
       flow->authorizedRate = fairRate;
+      if (newlyActive) flow->remainingQuota = quotaForRate(fc, fairRate);
       notifyFlow(fc, flow, NCCL_FC_RATE_UPDATE);
     }
   }
 
   INFO(NCCL_NET,
-       "FlowControl rank %d netDev %d: %d active, %.3f GiB/s each, %d pending",
-       fc->tpRank, netDev, active,
-       fairRate / (1024.0 * 1024.0 * 1024.0), fc->numPending);
+       "FlowControl rank %d netDev %d: %d active flows from %d senders, %.3f GiB/s per sender, %d pending",
+       fc->tpRank, netDev, active, senders,
+       senderRate / (1024.0 * 1024.0 * 1024.0), fc->numPending);
 }
 
-// Promotes one globally oldest pending flow. Caller recalculates affected NICs.
-static int promotePending(struct ncclRecvFlowControl* fc) {
+// Promotes the oldest pending flow on a NIC. Each NIC has an independent
+// concurrency budget so an idle NIC never waits behind another NIC's queue.
+static int promotePending(struct ncclRecvFlowControl* fc, int netDev) {
   if (fc->numPending == 0) return -1;
-  if (fc->maxConcurrent > 0 && fc->numActive >= fc->maxConcurrent) return -1;
+  if (fc->maxConcurrent > 0 &&
+      activeOnNetDev(fc, netDev) >= fc->maxConcurrent) {
+    return -1;
+  }
 
   int oldest = -1;
   uint64_t order = UINT64_MAX;
   for (int i = 0; i < NCCL_FC_MAX_FLOWS; i++) {
     if (fc->flows[i].state == NCCL_FLOW_PENDING &&
+        fc->flows[i].netDev == netDev &&
         fc->flows[i].arrivalOrder < order) {
       oldest = i;
       order = fc->flows[i].arrivalOrder;
@@ -134,13 +203,8 @@ static int promotePending(struct ncclRecvFlowControl* fc) {
 
 static void recalculateAfterActiveChange(struct ncclRecvFlowControl* fc,
                                          int oldNetDev) {
-  int promoted = promotePending(fc);
-  int promotedNetDev =
-      promoted >= 0 ? fc->flows[promoted].netDev : oldNetDev;
+  promotePending(fc, oldNetDev);
   recalculateNetDev(fc, oldNetDev);
-  if (promoted >= 0 && promotedNetDev != oldNetDev) {
-    recalculateNetDev(fc, promotedNetDev);
-  }
 }
 
 static void removeFlowByIndex(struct ncclRecvFlowControl* fc, int index,
@@ -167,6 +231,8 @@ static void proactiveRelease(struct ncclRecvFlowControl* fc, int index) {
   flow->state = NCCL_FLOW_OFFLOAD;
   flow->proactiveReleased = true;
   fc->numActive--;
+  flow->authorizedRate = bandwidthForNetDev(fc, oldNetDev);
+  notifyFlow(fc, flow, NCCL_FC_FLOW_BYPASS);
 
   INFO(NCCL_NET,
        "FlowControl rank %d: proactive release sender %d ch %d op %lu, remain=%ld",
@@ -185,11 +251,8 @@ static void rotateActive(struct ncclRecvFlowControl* fc, int index) {
   fc->numPending++;
   notifyFlow(fc, flow, NCCL_FC_RATE_UPDATE);
 
-  int promoted = promotePending(fc);
+  promotePending(fc, oldNetDev);
   recalculateNetDev(fc, oldNetDev);
-  if (promoted >= 0 && fc->flows[promoted].netDev != oldNetDev) {
-    recalculateNetDev(fc, fc->flows[promoted].netDev);
-  }
 }
 
 ncclResult_t ncclFlowControlInit(struct ncclRecvFlowControl* fc, int tpRank,
@@ -331,9 +394,9 @@ ncclResult_t ncclFlowControlAddFlow(struct ncclRecvFlowControl* fc, void* route,
   if (fc->bdpBytes > 0 && totalBytes > 0 && totalBytes <= fc->bdpBytes) {
     flow->state = NCCL_FLOW_OFFLOAD;
     flow->authorizedRate = bandwidthForNetDev(fc, netDev);
-    notifyFlow(fc, flow, NCCL_FC_RATE_UPDATE);
+    notifyFlow(fc, flow, NCCL_FC_FLOW_BYPASS);
   } else if (fc->maxConcurrent == 0 ||
-             fc->numActive < fc->maxConcurrent) {
+             activeOnNetDev(fc, netDev) < fc->maxConcurrent) {
     flow->state = NCCL_FLOW_ACTIVE;
     flow->authorizedRate = -1.0;
     flow->remainingQuota = fc->quotaPerRound;

@@ -112,6 +112,7 @@ struct ncclFcSenderFlow {
   bool hasRate;
   bool localDone;
   bool feedbackDone;
+  bool bypass;
 };
 
 struct ncclFcSenderState {
@@ -163,6 +164,7 @@ struct sendNetResources {
   ncclNetDeviceHandle_t* netDeviceHandle;
   volatile uint32_t* curr_hdp_reg;  // Curr GPU in ring (for rdma transport use only)
   bool isP2p;
+  bool fcEligible;
   struct ncclFcSenderState fcState;
 };
 
@@ -198,6 +200,7 @@ struct recvNetResources {
   ncclNetDeviceHandle_t* netDeviceHandle;
   volatile uint32_t* curr_hdp_reg;  // Curr GPU in ring (for rdma transport use only)
   bool isP2p;
+  bool fcEligible;
   struct ncclSocket fcListenSock;
   struct ncclSocket fcControlSock;
   bool hasFcListener;
@@ -221,6 +224,8 @@ static ncclResult_t canConnect(int* ret, struct ncclTopoSystem* topo, struct ncc
 NCCL_PARAM(NetSharedBuffers, "NET_SHARED_BUFFERS", -2);
 NCCL_PARAM(NetSharedComms, "NET_SHARED_COMMS", 1);
 NCCL_PARAM(RecvFcDebug, "RECV_FC_DEBUG", 0);
+NCCL_PARAM(RecvFcCollectiveEnable, "RECV_FC_COLLECTIVE_ENABLE", 0);
+NCCL_PARAM(RecvFcMinBytes, "RECV_FC_MIN_BYTES", 8 * 1024 * 1024);
 
 #if defined(HIP_CONTIGUOUS_MEMORY)
 RCCL_PARAM(NetContiguousMem, "NET_CONTIGUOUS_MEM", 0);
@@ -238,6 +243,7 @@ struct setupReq {
   int connIndex;
   uint32_t* curr_hdp_reg;
   int isP2p;
+  int fcEligible;
 };
 
 // Forward declaration
@@ -253,6 +259,9 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   req.channelId = channelId;
   req.connIndex = connIndex;
   req.isP2p = graph == NULL && !mscclIsCaller();
+  req.fcEligible =
+      req.isP2p || (graph != NULL && !mscclIsCaller() &&
+                    ncclParamRecvFcCollectiveEnable());
   req.curr_hdp_reg = 0;
   req.netDev = -1;
 
@@ -298,6 +307,9 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   req.channelId = channelId;
   req.connIndex = connIndex;
   req.isP2p = graph == NULL && !mscclIsCaller();
+  req.fcEligible =
+      req.isP2p || (graph != NULL && !mscclIsCaller() &&
+                    ncclParamRecvFcCollectiveEnable());
   req.netDev = -1;
 
   // Use myInfo->rank as the receiver uses its own NIC
@@ -710,6 +722,7 @@ static ncclResult_t sendProxySetup(struct ncclProxyConnection* connection, struc
   resources->connIndex = req->connIndex;
   resources->curr_hdp_reg = req->curr_hdp_reg;
   resources->isP2p = req->isP2p != 0;
+  resources->fcEligible = req->fcEligible != 0;
   ncclNetProperties_t props;
   NCCLCHECK(proxyState->ncclNet->getProperties(req->netDev, &props));
   /* DMA-BUF support */
@@ -746,6 +759,7 @@ static ncclResult_t recvProxySetup(struct ncclProxyConnection* connection, struc
   resources->connIndex = req->connIndex;
   resources->curr_hdp_reg = req->curr_hdp_reg;
   resources->isP2p = req->isP2p != 0;
+  resources->fcEligible = req->fcEligible != 0;
   ncclNetProperties_t props;
   NCCLCHECK(proxyState->ncclNet->getProperties(req->netDev, &props));
   /* DMA-BUF support */
@@ -754,7 +768,7 @@ static ncclResult_t recvProxySetup(struct ncclProxyConnection* connection, struc
   resources->netDeviceVersion = props.netDeviceVersion;
   resources->netDeviceType = props.netDeviceType;
 
-  if (proxyState->recvFlowControl && resources->isP2p) {
+  if (proxyState->recvFlowControl && resources->fcEligible) {
     NCCLCHECK(ncclFlowControlRegisterNic(proxyState->recvFlowControl,
                                          req->netDev, props.speed));
   }
@@ -768,7 +782,7 @@ static ncclResult_t recvProxySetup(struct ncclProxyConnection* connection, struc
   int hasControl = 0;
   resources->fcListenSock.fd = -1;
   resources->fcListenSock.acceptFd = -1;
-  if (proxyState->recvFlowControl && resources->isP2p &&
+  if (proxyState->recvFlowControl && resources->fcEligible &&
       proxyState->listenSock != NULL) {
     union ncclSocketAddress bindAddr;
     ncclResult_t fcResult =
@@ -877,7 +891,7 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
   }
   *done = 1;
 
-  if (req->hasFcControl && resources->isP2p) {
+  if (req->hasFcControl && resources->fcEligible) {
     NCCLCHECK(ncclSocketInit(&resources->fcState.controlSock,
                              &req->fcControlAddr, NCCL_SOCKET_MAGIC,
                              ncclSocketTypeProxy, proxyState->abortFlag, 0));
@@ -1304,16 +1318,39 @@ static inline uint64_t fcNowNs() {
   return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
-static ssize_t fcP2pFlowBytes(const struct ncclProxySubArgs* sub) {
+static ssize_t fcFlowBytes(const struct ncclProxySubArgs* sub) {
   if (sub->nbytes <= 0 || sub->nsteps <= 0) return 0;
 
-  // For non-registered P2P operations nbytes is the maximum bytes per step,
-  // not the total transfer size. The final step may be shorter, so this is a
-  // conservative upper bound; the explicit completion path removes the flow
-  // if that small overestimate prevents progress-based removal.
+  // For non-registered operations nbytes is the maximum bytes per step, not
+  // the total transfer size. The final step may be shorter, so this is a
+  // conservative upper bound; explicit completion removes any remainder.
   const ssize_t maxValue = std::numeric_limits<ssize_t>::max();
   if (sub->nbytes > maxValue / sub->nsteps) return maxValue;
   return sub->nbytes * sub->nsteps;
+}
+
+static bool fcPatternEligible(const struct ncclProxyArgs* args) {
+  if (args->pattern == ncclPatternSend ||
+      args->pattern == ncclPatternRecv) {
+    return true;
+  }
+  if (!ncclParamRecvFcCollectiveEnable() ||
+      args->coll != ncclFuncAllReduce) {
+    return false;
+  }
+  return args->pattern == ncclPatternRing ||
+         args->pattern == ncclPatternRingTwice;
+}
+
+static bool fcShouldTrack(const struct ncclProxyArgs* args,
+                          const struct ncclProxySubArgs* sub,
+                          bool fcEligible) {
+  if (!fcEligible || sub->nbytes <= 0 || !fcPatternEligible(args)) {
+    return false;
+  }
+
+  int64_t minBytes = ncclParamRecvFcMinBytes();
+  return minBytes <= 0 || fcFlowBytes(sub) >= minBytes;
 }
 
 static struct ncclFcSenderFlow* fcFindSenderFlow(
@@ -1404,7 +1441,10 @@ static void fcApplyRateMessage(struct ncclFcSenderState* state,
     }
     return;
   }
-  if (msg->type != NCCL_FC_RATE_UPDATE) return;
+  if (msg->type != NCCL_FC_RATE_UPDATE &&
+      msg->type != NCCL_FC_FLOW_BYPASS) {
+    return;
+  }
 
   if (flow == nullptr) {
     // Proxy opCounts are local bookkeeping values and are not guaranteed to
@@ -1453,6 +1493,7 @@ static void fcApplyRateMessage(struct ncclFcSenderState* state,
   if (flow->burstSize > 0.0) flow->lastRefillNs = fcNowNs();
   flow->rate = msg->authorizedRate;
   flow->hasRate = true;
+  flow->bypass = msg->type == NCCL_FC_FLOW_BYPASS;
   if (ncclParamRecvFcDebug()) {
     INFO(NCCL_NET,
          "FlowControl sender: feedback op %lu -> local op %lu rate %.3f GiB/s localDone=%d",
@@ -1516,6 +1557,7 @@ static bool fcSenderCanSend(struct ncclFcSenderState* state, uint64_t opCount,
   if (!state->hasControlSock) return true;
   struct ncclFcSenderFlow* flow = fcFindSenderFlow(state, opCount);
   if (flow == nullptr || !flow->hasRate || flow->rate <= 0.0) return false;
+  if (flow->bypass) return true;
 
   uint64_t now = fcNowNs();
   if (flow->burstSize == 0.0) {
@@ -1536,7 +1578,9 @@ static void fcSenderConsume(struct ncclFcSenderState* state, uint64_t opCount,
                             int bytes) {
   if (!state->hasControlSock) return;
   struct ncclFcSenderFlow* flow = fcFindSenderFlow(state, opCount);
-  if (flow) flow->tokens = std::max(0.0, flow->tokens - (double)bytes);
+  if (flow && !flow->bypass) {
+    flow->tokens = std::max(0.0, flow->tokens - (double)bytes);
+  }
 }
 
 static void fcSenderEndFlow(struct ncclFcSenderState* state,
@@ -1637,16 +1681,18 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_NET_COLLECT_POLL_CNT)
   g_npkit_net_poll_cnt++;
 #endif
-  bool useFlowControl =
-      args->pattern == ncclPatternSend || args->pattern == ncclPatternRecv;
+  bool useFlowControl = fcPatternEligible(args);
   if (args->state == ncclProxyOpReady) {
     for (int s=0; s<args->nsubs; s++) {
       struct ncclProxySubArgs* sub = args->subs+s;
       struct sendNetResources* resources = (struct sendNetResources*) (sub->connection->transportResources);
+      sub->fcTracked =
+          useFlowControl && resources->fcState.hasControlSock &&
+          fcShouldTrack(args, sub, resources->fcEligible);
       // Synchronization-only proxy ops have no receiver-side data flow.
       // Tracking them would consume the next FIFO feedback update and leave
       // the real data op permanently waiting for a rate.
-      if (useFlowControl && resources->isP2p && sub->nbytes > 0) {
+      if (sub->fcTracked) {
         NCCLCHECK(fcSenderBeginFlow(&resources->fcState, args->opCount));
       }
       // Round to next multiple of sliceSteps
@@ -1670,7 +1716,9 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
       for (int s = 0; s < args->nsubs; s++) {
         struct sendNetResources* resources =
             (struct sendNetResources*)args->subs[s].connection->transportResources;
-        if (resources->isP2p) fcPollRateUpdates(&resources->fcState);
+        if (args->subs[s].fcTracked) {
+          fcPollRateUpdates(&resources->fcState);
+        }
       }
     }
     int p = args->protocol;
@@ -1752,7 +1800,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
             }
             // Zero-byte protocol steps carry synchronization only. They have
             // no matching receiver data flow and must never wait for tokens.
-            if (useFlowControl && resources->isP2p && size > 0 &&
+            if (sub->fcTracked && size > 0 &&
                 !fcSenderCanSend(&resources->fcState, args->opCount,
                                  size, stepSize)) {
               continue;
@@ -1760,7 +1808,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
             // Data is ready, try to send.
             NCCLCHECK(proxyState->ncclNet->isend(resources->netSendComm, buff, size, resources->tpRank, sub->mhandle, sub->requests+buffSlot));
             if (sub->requests[buffSlot] != NULL) {
-              if (useFlowControl && resources->isP2p && size > 0) {
+              if (sub->fcTracked && size > 0) {
                 fcSenderConsume(&resources->fcState, args->opCount,
                                 size);
               }
@@ -1876,7 +1924,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
               if (sub->reg && sub->nbytes > 0) {
                 NCCLCHECK(proxyState->ncclNet->deregMr(resources->netSendComm, sub->mhandle));
               }
-              if (useFlowControl && resources->isP2p && sub->nbytes > 0) {
+              if (sub->fcTracked) {
                 fcSenderEndFlow(&resources->fcState, args->opCount);
               }
               args->done++;
@@ -1897,8 +1945,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_NET_COLLECT_POLL_CNT)
   g_npkit_net_poll_cnt++;
 #endif
-  bool useFlowControl =
-      args->pattern == ncclPatternSend || args->pattern == ncclPatternRecv;
+  bool useFlowControl = fcPatternEligible(args);
   if (args->state == ncclProxyOpReady) {
     if (useFlowControl && proxyState->recvFlowControl) {
       ncclFlowControlSetCallback(proxyState->recvFlowControl,
@@ -1929,13 +1976,16 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
       }
       groupSize++;
       struct recvNetResources* resources = (struct recvNetResources*) (sub->connection->transportResources);
-      if (useFlowControl && resources->isP2p && sub->nbytes > 0 &&
-          resources->hasFcControlSock && proxyState->recvFlowControl) {
+      sub->fcTracked =
+          useFlowControl && resources->hasFcControlSock &&
+          proxyState->recvFlowControl &&
+          fcShouldTrack(args, sub, resources->fcEligible);
+      if (sub->fcTracked) {
         double initialRate = 0.0;
         NCCLCHECK(ncclFlowControlAddFlow(
             proxyState->recvFlowControl, resources, resources->tpRemoteRank,
             resources->channelId, args->opCount, resources->netDev,
-            fcP2pFlowBytes(sub), &initialRate));
+            fcFlowBytes(sub), &initialRate));
       }
       maxRecvs = resources->maxRecvs;
       recvComm = resources->netRecvComm;
@@ -1957,7 +2007,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
       for (int s = 0; s < args->nsubs; s++) {
         struct recvNetResources* resources =
             (struct recvNetResources*)args->subs[s].connection->transportResources;
-        if (resources->isP2p) fcFlushRateUpdates(resources);
+        if (args->subs[s].fcTracked) fcFlushRateUpdates(resources);
       }
     }
     args->state = ncclProxyOpProgress;
@@ -1968,7 +2018,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
       for (int s = 0; s < args->nsubs; s++) {
         struct recvNetResources* resources =
             (struct recvNetResources*)args->subs[s].connection->transportResources;
-        if (resources->isP2p) fcFlushRateUpdates(resources);
+        if (args->subs[s].fcTracked) fcFlushRateUpdates(resources);
       }
     }
     int p = args->protocol;
@@ -2104,16 +2154,13 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             }
             sub->received += args->sliceSteps;
             for (uint64_t step=sub->received-args->sliceSteps; step<sub->received; step++) ncclProfilingRecord(args, s+i, step, ncclProxyProfileRecvFlushWait);
-            if (useFlowControl && proxyState->recvFlowControl &&
-                completedReceive) {
+            if (sub->fcTracked && completedReceive) {
               struct recvNetResources* resources =
                   (struct recvNetResources*)sub->connection->transportResources;
-              if (resources->isP2p) {
-                NCCLCHECK(ncclFlowControlReportProgress(
-                    proxyState->recvFlowControl, resources, args->opCount,
-                    completedSize));
-                fcFlushRateUpdates(resources);
-              }
+              NCCLCHECK(ncclFlowControlReportProgress(
+                  proxyState->recvFlowControl, resources, args->opCount,
+                  completedSize));
+              fcFlushRateUpdates(resources);
             }
             if (step < sub->nsteps) {
               struct recvNetResources* resources = (struct recvNetResources*) (sub->connection->transportResources);
@@ -2234,8 +2281,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
               if (sub->reg && sub->nbytes > 0) {
                 NCCLCHECK(proxyState->ncclNet->deregMr(resources->netRecvComm, sub->mhandle));
               }
-              if (useFlowControl && resources->isP2p && sub->nbytes > 0 &&
-                  proxyState->recvFlowControl) {
+              if (sub->fcTracked) {
                 NCCLCHECK(ncclFlowControlRemoveFlow(
                     proxyState->recvFlowControl, resources, args->opCount));
                 fcFlushRateUpdates(resources);
