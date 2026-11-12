@@ -13,6 +13,13 @@
 
 #include "msccl/msccl_lifecycle.h"
 
+thread_local bool ncclRxccAllToAll = false;
+struct ncclRxccAllToAllScope {
+  bool previous;
+  ncclRxccAllToAllScope() : previous(ncclRxccAllToAll) { ncclRxccAllToAll = true; }
+  ~ncclRxccAllToAllScope() { ncclRxccAllToAll = previous; }
+};
+
 const char* ncclFuncToString(ncclFunc_t fn) {
   switch (fn) {
   case ncclFuncAllGather: return "AllGather";
@@ -185,6 +192,7 @@ ncclResult_t ncclAllToAll_impl(const void* sendbuff, void* recvbuff, size_t coun
     int nRanks;
     NCCLCHECK(ncclCommCount(comm, &nRanks));
     if (count == 0) return ncclSuccess;
+    ncclRxccAllToAllScope rxccScope;
     NCCLCHECK(ncclGroupStart());
     // Rotate peer order by rank so every sender targets a different receiver
     // in each round. A global 0..N order creates synchronized incast at rank

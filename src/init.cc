@@ -488,6 +488,45 @@ RCCL_PARAM(CliqueIgnoreTopo, "CLIQUE_IGNORE_TOPO", 0);
 RCCL_PARAM(P2pNetDisable, "P2P_NET_DISABLE", 0);
 RCCL_PARAM(PivotAlltoallEnable, "PIVOT_ALLTOALL_ENABLE", 1);
 RCCL_PARAM(LL128ForceEnable, "LL128_FORCE_ENABLE", 0);
+
+// Experimental orientation override for the validated single-NIC gfx936 layout.
+// Reversing the local Ring exchanges its network-facing sender and receiver.
+// It does not change transport congestion feedback or the Tree graph. Keep this
+// opt-in: the faster direction depends on the GPU/NIC topology and GDR policy.
+RCCL_PARAM(RxccRingReverse, "RXCC_RING_REVERSE", 0);
+static void rxccOrientRing(struct ncclComm* comm, struct ncclTopoGraph* graph) {
+  if (rcclParamRxccRingReverse() != 1) return;
+  struct ncclTopoSystem* topo = comm->topo;
+  const int ngpus = topo->nodes[GPU].count;
+  if (ncclGetEnv("NCCL_GRAPH_FILE") || ncclGetEnv("NCCL_RINGS") ||
+      ncclGetEnv("NCCL_RINGS_REMAP") || topo->nHosts < 2 || ngpus != 8 ||
+      topo->nodes[NET].count != 1 || graph->pattern != NCCL_TOPO_PATTERN_RING ||
+      graph->crossNic || graph->collNet || graph->nIntraChannels ||
+      graph->typeIntra != PATH_NVL || graph->nChannels < 1) {
+    INFO(NCCL_GRAPH, "RXCC_RING_REVERSE skipped: explicit graph or unsupported topology");
+    return;
+  }
+  for (int g = 0; g < ngpus; g++) {
+    if (!IsArchMatch(topo->nodes[GPU].nodes[g].gpu.gcn, "gfx936")) return;
+  }
+  // Validate every channel before changing any, so fallback preserves the graph.
+  for (int c = 0; c < graph->nChannels; c++) {
+    if (graph->inter[2*c] != graph->inter[2*c+1]) return;
+    const int* intra = graph->intra + ngpus*c;
+    for (int g = 0; g < ngpus; g++) {
+      int occurrences = 0;
+      for (int j = 0; j < ngpus; j++)
+        occurrences += intra[j] == topo->nodes[GPU].nodes[g].gpu.rank;
+      if (occurrences != 1) return;
+    }
+  }
+  for (int c = 0; c < graph->nChannels; c++) {
+    int* intra = graph->intra + ngpus*c;
+    for (int g = 0; g < ngpus/2; g++) std::swap(intra[g], intra[ngpus-1-g]);
+  }
+  INFO(NCCL_GRAPH, "RXCC_RING_REVERSE applied: rank %d channels %d localGPUs %d",
+       comm->rank, graph->nChannels, ngpus);
+}
 NCCL_PARAM(AggChannelSize, "AGG_CHANNEL_SIZE", -2);
 NCCL_PARAM(DisableGraphHelper, "GRAPH_HELPER_DISABLE", 0);
 // GDRCOPY support: FIFO_ENABLE when enabled locates a workFifo in CUDA memory
@@ -1235,6 +1274,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   ringGraph->minChannels = 1;
   ringGraph->maxChannels = MAXCHANNELS/2;
   NCCLCHECKGOTO(ncclTopoCompute(comm->topo, ringGraph), ret, fail);
+  rxccOrientRing(comm, ringGraph);
   NCCLCHECKGOTO(ncclTopoPrintGraph(comm->topo, ringGraph), ret, fail);
 
   memset(treeGraph, 0, sizeof(struct ncclTopoGraph));

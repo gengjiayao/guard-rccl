@@ -3,3 +3,21 @@
 /coverage/
 build/
 ext/
+
+# Local RCCL experiments and generated build products.
+/build-*/
+/install-*/
+/experiments-*/
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.log
+*.tar.gz
+*.tgz
+__pycache__/
+.venv/
+.plotenv/
+.DS_Store
+._*

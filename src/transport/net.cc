@@ -17,6 +17,10 @@
 #include "profiler.h"
 #include "transport.h"
 #include "flowcontrol.h"
+#include "rxcc_budget.h"
+#include "rxcc_progress.h"
+#include "rxcc_semantic.h"
+#include <unordered_map>
 #include "graph.h"
 #include "graph/topo.h"
 #if defined(ENABLE_NPKIT)
@@ -25,6 +29,9 @@
 #include "msccl/msccl_lifecycle.h"
 #include <errno.h>
 #include <limits>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 
 static_assert(sizeof(ncclNetHandle_t) <= CONNECT_SIZE, "NET Connect info is too large");
 static_assert(sizeof(ncclNetHandle_t) + sizeof(union ncclSocketAddress) + sizeof(int) <= CONNECT_SIZE,
@@ -122,6 +129,7 @@ struct ncclFcSenderState {
   size_t rxOffset;
   uint64_t nextLocalOrder;
   uint64_t nextFeedbackOrder;
+  uint32_t pollCounter;
   struct ncclFcSenderFlow flows[NCCL_FC_SENDER_MAX_FLOWS];
 };
 
@@ -226,6 +234,8 @@ NCCL_PARAM(NetSharedComms, "NET_SHARED_COMMS", 1);
 NCCL_PARAM(RecvFcDebug, "RECV_FC_DEBUG", 0);
 NCCL_PARAM(RecvFcCollectiveEnable, "RECV_FC_COLLECTIVE_ENABLE", 0);
 NCCL_PARAM(RecvFcMinBytes, "RECV_FC_MIN_BYTES", 8 * 1024 * 1024);
+NCCL_PARAM(RecvFcCollectiveMinBytes, "RECV_FC_COLLECTIVE_MIN_BYTES", -1);
+NCCL_PARAM(RecvFcPollInterval, "RECV_FC_POLL_INTERVAL", 8);
 
 #if defined(HIP_CONTIGUOUS_MEMORY)
 RCCL_PARAM(NetContiguousMem, "NET_CONTIGUOUS_MEM", 0);
@@ -245,6 +255,34 @@ struct setupReq {
   int isP2p;
   int fcEligible;
 };
+
+// Opt-in, gfx936-specific transport policy. Collective connector 0 has private
+// buffers; generic Send/Recv (including AllToAll) uses connector 1 and retains
+// the deployment's host-staged send fallback. No runtime environment mutation.
+RCCL_PARAM(RxccCollectiveGdr, "RXCC_COLLECTIVE_GDR", 0);
+RCCL_PARAM(RxccCollectiveGdrRing, "RXCC_COLLECTIVE_GDR_RING", 1);
+static ncclResult_t rxccCollectiveGdr(struct ncclComm* comm, struct ncclTopoGraph* graph,
+    struct ncclPeerInfo* info, int64_t netId, int connIndex, int shared,
+    int proxyRank, int send, int* useGdr) {
+  const int policy = rcclParamRxccCollectiveGdr(); // bit 0: send, bit 1: receive
+  if (policy < 1 || policy > 3 || !(policy & (send ? 1 : 2)) ||
+      !graph || shared || connIndex != 0 ||
+      proxyRank != info->rank || comm->nNodes < 2) return ncclSuccess;
+  if (graph->pattern==NCCL_TOPO_PATTERN_RING && !rcclParamRxccCollectiveGdrRing())
+    return ncclSuccess;
+  int g, n;
+  NCCLCHECK(ncclTopoIdToIndex(comm->topo, GPU, info->busId, &g));
+  NCCLCHECK(ncclTopoIdToIndex(comm->topo, NET, netId, &n));
+  auto* gpu = comm->topo->nodes[GPU].nodes + g;
+  auto* net = comm->topo->nodes[NET].nodes + n;
+  if (!IsArchMatch(gpu->gpu.gcn, "gfx936") || !gpu->gpu.gdrSupport ||
+      !net->net.gdrSupport || gpu->paths[NET][n].type > PATH_SYS ||
+      gpu->paths[NET][n].type == PATH_PXN) return ncclSuccess;
+  *useGdr = 1;
+  INFO(NCCL_NET, "RXCC collective GDR rank=%d send=%d channel connector=%d distance=%d shared=%d",
+       info->rank, send, connIndex, gpu->paths[NET][n].type, shared);
+  return ncclSuccess;
+}
 
 // Forward declaration
 static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct ncclProxyArgs* args);
@@ -270,6 +308,7 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   if (connIndex == NCCL_CONN_IDX_P2P_NET) NCCLCHECK(ncclTopoGetIntraNetDev(comm->topo, myInfo->rank, graph, channelId, 1, &netId, &req.netDev));
   if (req.netDev < 0) NCCLCHECK(ncclTopoGetNetDev(comm, myInfo->rank, graph, channelId, peerInfo->rank, &netId, &req.netDev, &proxyRank));
   NCCLCHECK(ncclTopoCheckGdr(comm->topo, myInfo->busId, netId, 1, &req.useGdr));
+  NCCLCHECK(rxccCollectiveGdr(comm, graph, myInfo, netId, connIndex, req.shared, proxyRank, 1, &req.useGdr));
   send->conn.flags |= req.useGdr ? NCCL_DIRECT_NIC : 0;
   if (req.useGdr && !IsArchMatch(comm->topo->nodes[GPU].nodes[0].gpu.gcn, "gfx90a") && !IsArchMatch(comm->topo->nodes[GPU].nodes[0].gpu.gcn, "gfx94")) {
     CUDACHECK(hipDeviceGetAttribute((int*)&req.curr_hdp_reg, hipDeviceAttributeHdpMemFlushCntl, myInfo->cudaDev));
@@ -318,6 +357,7 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   if (connIndex == NCCL_CONN_IDX_P2P_NET) NCCLCHECK(ncclTopoGetIntraNetDev(comm->topo, myInfo->rank, graph, channelId, 0, &netId, &req.netDev));
   if (req.netDev < 0) NCCLCHECK(ncclTopoGetNetDev(comm, myInfo->rank, graph, channelId, myInfo->rank, &netId, &req.netDev, &proxyRank));
   NCCLCHECK(ncclTopoCheckGdr(comm->topo, myInfo->busId, netId, 0, &req.useGdr));
+  NCCLCHECK(rxccCollectiveGdr(comm, graph, myInfo, netId, connIndex, req.shared, proxyRank, 0, &req.useGdr));
 
   // Determine whether we need to flush the GDR buffer on recv or not
   if (req.useGdr) {
@@ -1319,6 +1359,7 @@ static inline uint64_t fcNowNs() {
 }
 
 static ssize_t fcFlowBytes(const struct ncclProxySubArgs* sub) {
+  if (sub->flowBytes > 0) return sub->flowBytes;
   if (sub->nbytes <= 0 || sub->nsteps <= 0) return 0;
 
   // For non-registered operations nbytes is the maximum bytes per step, not
@@ -1350,6 +1391,10 @@ static bool fcShouldTrack(const struct ncclProxyArgs* args,
   }
 
   int64_t minBytes = ncclParamRecvFcMinBytes();
+  int64_t collectiveMinBytes = ncclParamRecvFcCollectiveMinBytes();
+  if (args->coll == ncclFuncAllReduce && collectiveMinBytes >= 0) {
+    minBytes = collectiveMinBytes;
+  }
   return minBytes <= 0 || fcFlowBytes(sub) >= minBytes;
 }
 
@@ -1415,6 +1460,10 @@ static ncclResult_t fcSenderBeginFlow(struct ncclFcSenderState* state,
       state->flows[i].localOpCount = opCount;
       state->flows[i].localOrder = state->nextLocalOrder++;
       state->flows[i].hasLocalKey = true;
+      // Start fail-open. The receiver can replace this optimistic bypass with
+      // a paced rate as soon as it observes competing senders.
+      state->flows[i].hasRate = true;
+      state->flows[i].bypass = true;
       if (ncclParamRecvFcDebug()) {
         INFO(NCCL_NET, "FlowControl sender: begin local op %lu", opCount);
       }
@@ -1511,6 +1560,14 @@ static void fcApplyRateMessage(struct ncclFcSenderState* state,
 // desynchronize the feedback stream.
 static void fcPollRateUpdates(struct ncclFcSenderState* state) {
   if (!state->hasControlSock) return;
+  int64_t pollInterval = ncclParamRecvFcPollInterval();
+  // Rate changes are much less frequent than proxy progress calls. Polling
+  // every paced pass turns the TCP control socket into a hot-path syscall and
+  // hurts FCT even when the cached authorization remains valid.
+  if (pollInterval > 1 && ++state->pollCounter < (uint32_t)pollInterval) {
+    return;
+  }
+  state->pollCounter = 0;
   int fd = -1;
   if (ncclSocketGetFd(&state->controlSock, &fd) != ncclSuccess || fd < 0) {
     state->hasControlSock = false;
@@ -1556,8 +1613,9 @@ static bool fcSenderCanSend(struct ncclFcSenderState* state, uint64_t opCount,
                             int bytes, int stepSize) {
   if (!state->hasControlSock) return true;
   struct ncclFcSenderFlow* flow = fcFindSenderFlow(state, opCount);
-  if (flow == nullptr || !flow->hasRate || flow->rate <= 0.0) return false;
+  if (flow == nullptr) return false;
   if (flow->bypass) return true;
+  if (!flow->hasRate || flow->rate <= 0.0) return false;
 
   uint64_t now = fcNowNs();
   if (flow->burstSize == 0.0) {
@@ -1677,11 +1735,43 @@ static void fcFlushRateUpdates(struct recvNetResources* resources) {
 static int g_npkit_net_poll_cnt = 0;
 #endif
 
+RCCL_PARAM_DECLARE(RxccEnable);
+RCCL_PARAM_DECLARE(RxccScheduleReport);
+RCCL_PARAM(RxccArSendMode, "RXCC_AR_SEND_MODE", 0);
+RCCL_PARAM(RxccArTailSlices, "RXCC_AR_TAIL_SLICES", 2);
+RCCL_PARAM(RxccArPhaseMode, "RXCC_AR_PHASE_MODE", 0);
+RCCL_PARAM(RxccArReduceWindow, "RXCC_AR_REDUCE_WINDOW", 2);
+RCCL_PARAM(RxccArGatherWindow, "RXCC_AR_GATHER_WINDOW", 8);
+RCCL_PARAM(RxccArTailWindow, "RXCC_AR_TAIL_WINDOW", 0);
+
+struct RxccSemanticPhaseStats {
+  uint64_t decisions[3]={}, blocked[3]={}, tailDecisions=0;
+  ~RxccSemanticPhaseStats() {
+    if (rcclParamRxccScheduleReport() && (decisions[1] || decisions[2]))
+      fprintf(stderr,"RXCC_SEMANTIC_PHASE reduce_decisions=%lu gather_decisions=%lu reduce_blocked=%lu gather_blocked=%lu tail_decisions=%lu reduce_window=%ld gather_window=%ld tail_window=%ld\n",
+        decisions[1],decisions[2],blocked[1],blocked[2],tailDecisions,
+        rcclParamRxccArReduceWindow(),rcclParamRxccArGatherWindow(),rcclParamRxccArTailWindow());
+  }
+};
+static thread_local RxccSemanticPhaseStats rxccSemanticPhaseStats;
+
+struct RxccSemanticSendStats {
+  uint64_t creditPriority=0, completionPriority=0, tailVisits=0;
+  ~RxccSemanticSendStats() {
+    if (rcclParamRxccScheduleReport() && (creditPriority || completionPriority || tailVisits))
+      fprintf(stderr,"RXCC_SEMANTIC_SEND credit_priority=%lu completion_priority=%lu tail_visits=%lu mode=%ld tail_slices=%ld\n",
+        creditPriority,completionPriority,tailVisits,rcclParamRxccArSendMode(),rcclParamRxccArTailSlices());
+  }
+};
+static thread_local RxccSemanticSendStats rxccSemanticSendStats;
+
 static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct ncclProxyArgs* args) {
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_NET_COLLECT_POLL_CNT)
   g_npkit_net_poll_cnt++;
 #endif
   bool useFlowControl = fcPatternEligible(args);
+  const int arSendMode=(rcclParamRxccEnable() && args->coll==ncclFuncAllReduce &&
+    args->protocol==NCCL_PROTO_SIMPLE) ? rcclParamRxccArSendMode() : 0;
   if (args->state == ncclProxyOpReady) {
     for (int s=0; s<args->nsubs; s++) {
       struct ncclProxySubArgs* sub = args->subs+s;
@@ -1726,6 +1816,11 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
     for (int s=0; s<args->nsubs; s++) {
       struct ncclProxySubArgs* sub = args->subs+s;
       if (sub->done == sub->nsteps) continue;
+      const bool sendPriority=arSendMode &&
+        (rxccArSendPriority(arSendMode,sub->nsteps-sub->done,
+          uint64_t(std::max<int64_t>(1,rcclParamRxccArTailSlices()))*args->sliceSteps) ||
+         (arSendMode==3 && rxccArStageAt(sub->rxccArStage,sub->rxccArPhaseSteps,sub->transmitted)==2));
+      if (sendPriority && arSendMode==1) rxccSemanticSendStats.tailVisits++;
       struct sendNetResources* resources = (struct sendNetResources*) (sub->connection->transportResources);
       volatile struct ncclConnFifo* connFifo = (volatile struct ncclConnFifo*)resources->recvMem->connFifo;
       int stepSize = resources->buffSizes[p] / NCCL_STEPS;
@@ -1751,7 +1846,10 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
           ncclProfilingRecord(args, s, step, ncclProxyProfileSendGPUWait);
         }
         args->idle = 0;
-        continue;
+        // Forward newly ready AllReduce data without waiting for another
+        // full proxy sweep to finish preposting future buffer credits.
+        if (!sendPriority) continue;
+        rxccSemanticSendStats.creditPriority++;
       }
       // Check whether we received data from the GPU and send it to the network
       if (sub->transmitted < sub->posted && sub->transmitted < sub->done + NCCL_STEPS) {
@@ -1833,7 +1931,10 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
               sub->transmitted += args->sliceSteps;
               for (uint64_t step=sub->transmitted-args->sliceSteps; step<sub->transmitted; step++) ncclProfilingRecord(args, s, step, ncclProxyProfileSendWait);
               args->idle = 0;
-              continue;
+              // Completion of the last slices releases the collective's
+              // dependency chain; check it in this pass when prioritized.
+              if (!sendPriority) continue;
+              rxccSemanticSendStats.completionPriority++;
             }
           }
         }
@@ -1941,12 +2042,167 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
 
 RCCL_PARAM(NetHdpFlush, "NET_HDP_FLUSH", 0);
 
+RCCL_PARAM(RxccEnable, "RXCC_ENABLE", 0);
+RCCL_PARAM(RxccA2aWindow, "RXCC_A2A_WINDOW", 2);
+RCCL_PARAM(RxccArWindow, "RXCC_AR_WINDOW", NCCL_STEPS);
+RCCL_PARAM(RxccArEager, "RXCC_AR_EAGER", 1);
+RCCL_PARAM(RxccA2aEager, "RXCC_A2A_EAGER", 0);
+RCCL_PARAM(RxccTrace, "RXCC_TRACE", 0);
+RCCL_PARAM(RxccA2aAdaptive, "RXCC_A2A_ADAPTIVE", 0);
+RCCL_PARAM(RxccBudgetBytes, "RXCC_BUDGET_BYTES", 0);
+RCCL_PARAM(RxccBudgetArReserve, "RXCC_BUDGET_AR_RESERVE", 0);
+RCCL_PARAM(RxccUnified, "RXCC_UNIFIED", 0);
+RCCL_PARAM(RxccArAdaptive, "RXCC_AR_ADAPTIVE", 0);
+RCCL_PARAM(RxccProgressMode, "RXCC_PROGRESS_MODE", 0);
+RCCL_PARAM(RxccProgressEpochUs, "RXCC_PROGRESS_EPOCH_US", 2000);
+RCCL_PARAM(RxccProgressDelayPercent, "RXCC_PROGRESS_DELAY_PERCENT", 200);
+RCCL_PARAM(RxccProgressReport, "RXCC_PROGRESS_REPORT", 0);
+
+struct RxccProgressBucket {
+  RxccProgressController control;
+  int kind=0,bin=0,pattern=0,native=0,initial=0;
+};
+struct RxccProgressOp {
+  RxccProgressBucket* bucket=nullptr;
+  uint64_t postedNs[NCCL_PROXY_MAX_SUBS][NCCL_STEPS]={};
+};
+struct RxccProgressLocal {
+  std::unordered_map<ncclProxyArgs*,RxccProgressOp> ops;
+  std::unordered_map<uint64_t,RxccProgressBucket> buckets;
+  RxccProgressBucket* bucket(bool ar,uint64_t bytes,int pattern,int native,int initial) {
+    int bin=bytes ? 63-__builtin_clzll(bytes) : 0;
+    uint64_t key=(uint64_t(ar)<<24)|(uint64_t(pattern)<<16)|(uint64_t(bin)<<8)|
+      (uint64_t(native)<<4)|uint64_t(initial);
+    auto& b=buckets[key];
+    if(!b.control.mode) {
+      b.kind=ar?0:1;b.bin=bin;b.pattern=pattern;b.native=native;b.initial=initial;
+      int mode=rcclParamRxccProgressMode();
+      int floor=std::min(native,ar?2:1),ceiling=mode==4?std::min(native,4):initial;
+      b.control.init(mode,initial,floor,ceiling,
+        uint64_t(std::max<int64_t>(100,rcclParamRxccProgressEpochUs()))*1000,
+        double(rcclParamRxccProgressDelayPercent())/100.0);
+    }
+    return &b;
+  }
+  ~RxccProgressLocal() {
+    if(!rcclParamRxccProgressReport())return;
+    for(const auto& entry:buckets) {
+      const auto& b=entry.second;const auto& c=b.control;
+      fprintf(stderr,"RXCC_PROGRESS pid=%d primitive=%s bin=%d pattern=%d native=%d initial=%d mode=%d completions=%lu epochs=%lu pressure=%lu changes=%lu probes=%lu accepted=%lu rejected=%lu remaining=%lu final=%d windows=%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        getpid(),b.kind==0?"ar":"a2a",b.bin,b.pattern,b.native,b.initial,c.mode,
+        c.completions,c.epochs,c.pressureEpochs,c.changes,c.probes,c.accepted,c.rejected,c.inFlight,c.window,
+        c.windowSamples[1],c.windowSamples[2],c.windowSamples[3],c.windowSamples[4],
+        c.windowSamples[5],c.windowSamples[6],c.windowSamples[7],c.windowSamples[8]);
+    }
+  }
+};
+static thread_local RxccProgressLocal rxccProgress;
+static uint64_t rxccProgressNow() {
+  struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
+  return uint64_t(ts.tv_sec)*1000000000+ts.tv_nsec;
+}
+
+// RXCC_WINDOW_HELPER_BEGIN
+// Passive feedback caps the native budget; it does not multiply a budget that
+// proactive control already reduced. Preserve two AR slices where possible.
+static int rxccUnifiedWindow(int configured, int native, int scale, bool ar) {
+  int proactive = std::max(1, std::min(native, configured));
+  int floor = std::min(native, ar ? 2 : 1);
+  int passive = std::max(floor, std::min(native, 8*scale/256));
+  return std::min(proactive, passive);
+}
+// RXCC_WINDOW_HELPER_END
+
+struct RxccSizeTrace {
+  uint64_t minBytes=0, maxBytes=0, decisions=0, activeBlocks=0, feedbackCaps=0, feedbackBlocks=0;
+};
+
+// A node-local sampler writes this 64-byte record. The data path never reads
+// sysfs. Missing/stale telemetry restores the configured proactive window.
+struct RxccTelemetry {
+  uint64_t updatedNs;
+  uint32_t scaleQ8;
+  uint32_t valid;
+  uint64_t reserved[6];
+};
+struct RxccLocal {
+  RxccBudget budget;
+  RxccSizeTrace sizes[2][64];
+  const RxccTelemetry* telemetry = nullptr;
+  bool initialized = false;
+  uint32_t polls = 0;
+  int scale = 256;
+  uint64_t a2aOps = 0, arOps = 0, grants = 0, blocked = 0, feedbackPolls = 0;
+  void initialize() {
+    if (initialized) return;
+    initialized = true;
+    if (rcclParamRxccBudgetBytes() > 0) budget.initialize(getenv("RCCL_RXCC_BUDGET_PATH"));
+    const char* path = getenv("RCCL_RXCC_STATE_PATH");
+    if (!path || !*path) return;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(RxccTelemetry)) {
+      void* p = mmap(nullptr, sizeof(RxccTelemetry), PROT_READ, MAP_SHARED, fd, 0);
+      if (p != MAP_FAILED) telemetry = (const RxccTelemetry*)p;
+    }
+    close(fd);
+  }
+  int getScale() {
+    initialize();
+    if (!telemetry || (polls++ & 1023)) return scale;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = uint64_t(ts.tv_sec)*1000000000 + ts.tv_nsec;
+    uint64_t updated = __atomic_load_n(&telemetry->updatedNs, __ATOMIC_ACQUIRE);
+    uint32_t value = __atomic_load_n(&telemetry->scaleQ8, __ATOMIC_RELAXED);
+    uint32_t valid = __atomic_load_n(&telemetry->valid, __ATOMIC_RELAXED);
+    if (valid && now >= updated && now-updated < 250000000 && value >= 32 && value <= 256) {
+      scale = value;
+      if (scale < 256) feedbackPolls++;
+    } else scale = 256;
+    return scale;
+  }
+  ~RxccLocal() {
+    if (initialized && rcclParamRxccTrace())
+      fprintf(stderr, "RXCC pid=%d a2a_ops=%lu ar_ops=%lu grants=%lu blocked=%lu feedback_polls=%lu\n",
+              getpid(), a2aOps, arOps, grants, blocked, feedbackPolls);
+    if (rcclParamRxccTrace()) for (int kind=0; kind<2; kind++) for (int bin=0; bin<64; bin++) {
+      const auto& t=sizes[kind][bin];
+      if (t.decisions) fprintf(stderr,"RXCC_SIZE pid=%d primitive=%s min_bytes=%lu max_bytes=%lu decisions=%lu active_blocks=%lu feedback_caps=%lu feedback_blocks=%lu\n",
+          getpid(),kind==0?"ar":"a2a",t.minBytes,t.maxBytes,t.decisions,t.activeBlocks,t.feedbackCaps,t.feedbackBlocks);
+    }
+    if (telemetry) munmap((void*)telemetry, sizeof(RxccTelemetry));
+  }
+};
+static thread_local RxccLocal rxccLocal;
+
 static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct ncclProxyArgs* args) {
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_NET_COLLECT_POLL_CNT)
   g_npkit_net_poll_cnt++;
 #endif
   bool useFlowControl = fcPatternEligible(args);
+  const bool rxcc = rcclParamRxccEnable() && args->protocol == NCCL_PROTO_SIMPLE;
+  const bool rxccAr = rxcc && args->coll == ncclFuncAllReduce &&
+    args->pattern != ncclPatternRecv && args->pattern != ncclPatternSend;
+  bool rxccA2a = false;
+  if (rxcc) for (int s=0; s<args->nsubs; s++) rxccA2a |= args->subs[s].rxccAllToAll;
+  const bool eager = (rxccAr && rcclParamRxccArEager()) || (rxccA2a && rcclParamRxccA2aEager());
+  const int scale = rxcc ? rxccLocal.getScale() : 256;
+  const bool sharedBudget = rxcc && rxccLocal.budget.state != nullptr;
+  const bool progressFeedback=rxcc && (rxccAr||rxccA2a) && rcclParamRxccProgressMode()>0;
+  const bool phaseControl=rxccAr && rcclParamRxccArPhaseMode();
+  RxccProgressOp* progressOp=nullptr;
+  uint64_t progressNow=0;
+  if(progressFeedback) {
+    progressNow=rxccProgressNow();
+    if(args->state==ncclProxyOpReady)rxccProgress.ops[args]=RxccProgressOp{};
+    auto it=rxccProgress.ops.find(args);
+    if(it!=rxccProgress.ops.end())progressOp=&it->second;
+  }
   if (args->state == ncclProxyOpReady) {
+    if (rxccAr) rxccLocal.arOps++;
+    if (rxccA2a) rxccLocal.a2aOps++;
     if (useFlowControl && proxyState->recvFlowControl) {
       ncclFlowControlSetCallback(proxyState->recvFlowControl,
                                  fcRateChangeCallback, nullptr);
@@ -2034,6 +2290,69 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         struct ncclProxySubArgs* sub = subGroup + i;
         if (sub->posted < sub->nsteps) {
           if (sub->posted >= sub->done + maxDepth) { subCount = 0; break; }
+          // Bound outstanding network grants, without changing shared buffer
+          // indices or gating zero-byte synchronization and registered buffers.
+          if (rxcc && !sub->reg && sub->nbytes > 0 && (rxccAr || sub->rxccAllToAll)) {
+            int configured = rxccAr ? rcclParamRxccArWindow() : rcclParamRxccA2aWindow();
+            int semanticStage=0;
+            if (rxccAr && rcclParamRxccArAdaptive()) {
+              // Calibrated Tree region only; Ring and bandwidth-bound messages
+              // retain native depth. No rank-local feedback changes algorithms.
+              uint64_t bytes=sub->rxccPeerBytes;
+              configured=(args->pattern==ncclPatternTreeUpDown && bytes>=(2ULL<<20) && bytes<=(6ULL<<20)) ? 2 : NCCL_STEPS;
+            }
+            if (phaseControl) {
+              semanticStage=rxccArStageAt(sub->rxccArStage,sub->rxccArPhaseSteps,sub->posted);
+              if (semanticStage) {
+                configured=std::max<int64_t>(1,std::min<int64_t>(NCCL_STEPS,
+                  semanticStage==1 ? rcclParamRxccArReduceWindow() : rcclParamRxccArGatherWindow()));
+                if (rcclParamRxccArTailWindow()>0 && sub->nsteps-sub->done<=
+                    uint64_t(std::max<int64_t>(1,rcclParamRxccArTailSlices()))*args->sliceSteps) {
+                  configured=std::max<int64_t>(1,std::min<int64_t>(NCCL_STEPS,rcclParamRxccArTailWindow()));
+                  rxccSemanticPhaseStats.tailDecisions++;
+                }
+                rxccSemanticPhaseStats.decisions[semanticStage]++;
+              }
+            }
+            if (sub->rxccAllToAll && rcclParamRxccA2aAdaptive()) {
+              // Per-peer demand before channel partitioning, not a 48-rank
+              // total-size threshold. Tiny exchanges retain native depth.
+              uint64_t bytes = sub->rxccPeerBytes;
+              configured = bytes < (128ULL << 10) ? NCCL_STEPS :
+                           bytes < (512ULL << 10) ? 1 :
+                           bytes <= (4ULL << 20) ? 2 : 1;
+            }
+            // Feedback changes one aggregate budget when available. Avoid
+            // multiplying every independent flow window by the same signal.
+            int slices = std::max(1, std::min(NCCL_STEPS, configured)*(sharedBudget ? 256 : scale)/256);
+            int nativeSlices=std::max(1,maxDepth/args->sliceSteps);
+            int activeSlices=std::max(1,std::min(nativeSlices,configured));
+            if (rcclParamRxccUnified()) slices=rxccUnifiedWindow(configured,nativeSlices,sharedBudget?256:scale,rxccAr);
+            if(progressOp) {
+              if(!progressOp->bucket)progressOp->bucket=rxccProgress.bucket(
+                rxccAr,sub->rxccPeerBytes,args->pattern,nativeSlices,activeSlices);
+              if(rcclParamRxccProgressMode()>1)
+                slices=std::max(1,std::min(nativeSlices,progressOp->bucket->control.window));
+            }
+            uint64_t outstanding=sub->posted-sub->received;
+            if (rcclParamRxccTrace()) {
+              uint64_t bytes=sub->rxccPeerBytes;
+              int bin=bytes ? 63-__builtin_clzll(bytes) : 0;
+              auto& t=rxccLocal.sizes[rxccAr?0:1][bin];
+              if (!t.decisions || bytes<t.minBytes) t.minBytes=bytes;
+              if (bytes>t.maxBytes) t.maxBytes=bytes;
+              t.decisions++;
+              if (activeSlices<nativeSlices && outstanding>=uint64_t(activeSlices*args->sliceSteps)) t.activeBlocks++;
+              if (slices<activeSlices) t.feedbackCaps++;
+              if (slices<activeSlices && outstanding>=uint64_t(slices*args->sliceSteps) && outstanding<uint64_t(activeSlices*args->sliceSteps)) t.feedbackBlocks++;
+            }
+            if (outstanding >= uint64_t(slices*args->sliceSteps)) {
+              if (semanticStage) rxccSemanticPhaseStats.blocked[semanticStage]++;
+              rxccLocal.blocked++;
+              subCount = 0;
+              break;
+            }
+          }
           struct recvNetResources* resources = (struct recvNetResources*) (sub->connection->transportResources);
           if (sub->reg) maxDepth = 1;
           int stepSize = resources->buffSizes[p] / NCCL_STEPS;
@@ -2067,10 +2386,32 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         uint64_t step = subGroup->posted;
         struct recvNetResources* resources = (struct recvNetResources*) (subGroup->connection->transportResources);
         void** requestPtr = subGroup->requests+(step%NCCL_STEPS);
-        NCCLCHECK(proxyState->ncclNet->irecv(resources->netRecvComm, subCount, ptrs, sizes, tags, mhandles, requestPtr));
+        uint64_t* held = subGroup->rxccReserved+(step%NCCL_STEPS);
+        bool eligible = sharedBudget;
+        for (int i=0; i<subGroup->groupSize; i++)
+          eligible &= !subGroup[i].reg && (rxccAr || subGroup[i].rxccAllToAll);
+        if (eligible) {
+          uint64_t capacity = 0;
+          for (int i=0; i<subCount; i++) capacity += sizes[i];
+          uint64_t limit = uint64_t(rcclParamRxccBudgetBytes())*scale/256;
+          // Optional AllReduce headroom. The progress floor applies to both
+          // collectives, so this is a soft admission budget, not a hard cap.
+          uint64_t headroom = std::max<int64_t>(0, rcclParamRxccBudgetArReserve());
+          if (!rxccAr) limit -= std::min(limit, headroom);
+          bool progressFloor = subGroup->posted == subGroup->received;
+          if (!rxccLocal.budget.acquire(capacity, limit, progressFloor, rxccAr, held)) continue;
+        }
+        ncclResult_t recvResult = proxyState->ncclNet->irecv(resources->netRecvComm, subCount, ptrs, sizes, tags, mhandles, requestPtr);
+        if (recvResult != ncclSuccess || !*requestPtr) rxccLocal.budget.release(held);
+        NCCLCHECK(recvResult);
         if (*requestPtr) {
+          if(progressOp && progressOp->bucket) {
+            progressOp->postedNs[s][step%NCCL_STEPS]=progressNow;
+            progressOp->bucket->control.grant(progressNow);
+          }
           subGroup->recvRequestsCache[step%NCCL_STEPS] = *requestPtr;
           subGroup->recvRequestsSubCount = subCount;
+          if (rxcc) rxccLocal.grants += subCount;
           for (int i=0; i<subGroup->groupSize; i++) {
             struct ncclProxySubArgs* sub = subGroup+i;
 
@@ -2096,7 +2437,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         }
       }
     }
-    if (args->idle == 0) return ncclSuccess;
+    if (args->idle == 0 && !eager) return ncclSuccess;
 
     for (int s=0; s<args->nsubs; s+=args->subs[s].groupSize) {
       struct ncclProxySubArgs* subGroup = args->subs+s;
@@ -2109,10 +2450,19 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         for (int i=0; i<NCCL_PROXY_MAX_SUBS; i++) sizes[i] = 0;
         NCCLCHECK(proxyState->ncclNet->test(subGroup->requests[step%NCCL_STEPS], &done, sizes));
         if (done) {
+          rxccLocal.budget.release(subGroup->rxccReserved+(step%NCCL_STEPS));
           int needFlush = 0;
           int totalSize = 0;
           int subIndex = 0;
           for (int i=0; i<NCCL_PROXY_MAX_SUBS; i++) totalSize += sizes[i];
+          if(progressOp && progressOp->bucket) {
+            uint64_t& posted=progressOp->postedNs[s][step%NCCL_STEPS];
+            if(posted) {
+              progressOp->bucket->control.complete(progressNow,std::max(0,totalSize),
+                progressNow>=posted?progressNow-posted:0);
+              posted=0;
+            }
+          }
           for (int i=0; i<subGroup->groupSize; i++) {
             struct ncclProxySubArgs* sub = subGroup + i;
 
@@ -2222,7 +2572,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         }
       }
     }
-    if (args->idle == 0) return ncclSuccess;
+    if (args->idle == 0 && !eager) return ncclSuccess;
 
     for (int s=0; s<args->nsubs; s+=args->subs[s].groupSize) {
       struct ncclProxySubArgs* subGroup = args->subs+s;
@@ -2253,7 +2603,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         }
       }
     }
-    if (args->idle == 0) return ncclSuccess;
+    if (args->idle == 0 && !eager) return ncclSuccess;
 
     for (int s=0; s<args->nsubs; s+=args->subs[s].groupSize) {
       struct ncclProxySubArgs* subGroup = args->subs+s;
@@ -2295,6 +2645,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
     }
     if (args->done == args->nsubs) {
       args->state = ncclProxyOpNone;
+      if(progressOp)rxccProgress.ops.erase(args);
     }
   }
   return ncclSuccess;

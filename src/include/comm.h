@@ -240,6 +240,7 @@ struct ncclTaskP2p {
   void* buff;
   size_t bytes;
   uint64_t opCount;
+  bool rxccAllToAll;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

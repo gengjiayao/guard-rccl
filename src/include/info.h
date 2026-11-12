@@ -13,6 +13,9 @@
 #include "core.h"
 #include "utils.h"
 
+// Preserve the originating collective when AllToAll expands into grouped P2P.
+extern thread_local bool ncclRxccAllToAll;
+
 // Used to pass NCCL call information between functions
 struct ncclInfo {
   ncclFunc_t coll;

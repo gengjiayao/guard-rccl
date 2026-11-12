@@ -55,6 +55,9 @@ union ncclProxyOpSpecifics {
 struct ncclProxyOp {
   struct ncclProxyConnection* connection;
   ssize_t nbytes;
+  // Logical transfer size for receiver-driven flow control. nbytes is the
+  // padded per-step transport capacity for non-registered operations.
+  ssize_t flowBytes;
   uint64_t opCount;
   int root:30;
   uint32_t connIndex:2;
@@ -70,6 +73,10 @@ struct ncclProxyOp {
   uint8_t /*ncclPattern_t*/ pattern;
   uint8_t protocol;
   uint8_t reg;
+  bool rxccAllToAll;
+  uint8_t rxccArStage; // 1: Tree reduction, 2: Tree distribution; 0 otherwise.
+  uint32_t rxccArPhaseSteps; // Ring steps in one reduce-scatter/all-gather phase.
+  uint64_t rxccPeerBytes;
   // collnet buffer reg handles
   void* sendMhandle;
   void* recvMhandle;
@@ -98,8 +105,13 @@ struct ncclProxySubArgs {
   int channelId;
   int nsteps;
   ssize_t nbytes;
+  ssize_t flowBytes;
   int peer;
   bool fcTracked;
+  bool rxccAllToAll;
+  uint8_t rxccArStage;
+  uint32_t rxccArPhaseSteps;
+  uint64_t rxccPeerBytes;
 
   int groupSize; // Number of consecutive sub operations sharing the same recvComm
   uint64_t base;
@@ -111,6 +123,7 @@ struct ncclProxySubArgs {
   uint64_t end;
   void* requests[NCCL_STEPS];
   void* profilingEvents[NCCL_STEPS];
+  uint64_t rxccReserved[NCCL_STEPS]; // Exact grant capacities, refunded on CQ completion.
   void* recvRequestsCache[NCCL_STEPS];
   int recvRequestsSubCount;
 

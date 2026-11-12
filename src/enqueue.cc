@@ -21,6 +21,7 @@
 #include "transport.h"
 #include "common.h"
 #include "api_trace.h"
+#include "rxcc_semantic.h"
 #include <cstring> // std::memcpy
 #include <cinttypes> // PRIx64
 
@@ -46,6 +47,50 @@ static ncclKernelMatch const ncclKerns[2] = {
 #endif
 
 NCCL_PARAM(L1SharedMemoryCarveout, "L1_SHARED_MEMORY_CARVEOUT", 0);
+RCCL_PARAM_DECLARE(RxccEnable);
+RCCL_PARAM(RxccArPolicy, "RXCC_AR_POLICY", 0);
+RCCL_PARAM(RxccArLlThreads, "RXCC_AR_LL_THREADS", 0);
+RCCL_PARAM(RxccArLlThreadsMaxBytes, "RXCC_AR_LL_THREADS_MAX_BYTES", (128 << 10));
+RCCL_PARAM(RxccA2aMidPeers, "RXCC_A2A_MID_PEERS", 0);
+RCCL_PARAM(RxccA2aCompactChannels, "RXCC_A2A_COMPACT_CHANNELS", 0);
+RCCL_PARAM(RxccA2aCompactMinBytes, "RXCC_A2A_COMPACT_MIN_BYTES", (16 << 10));
+RCCL_PARAM(RxccA2aCompactMaxBytes, "RXCC_A2A_COMPACT_MAX_BYTES", (32 << 10));
+RCCL_PARAM(RxccA2aMidOrder, "RXCC_A2A_MID_ORDER", 1);
+RCCL_PARAM(RxccA2aMidMinBytes, "RXCC_A2A_MID_MIN_BYTES", 0);
+RCCL_PARAM(RxccA2aMidMaxBytes, "RXCC_A2A_MID_MAX_BYTES", 0);
+RCCL_PARAM(RxccArChunkCap, "RXCC_AR_CHUNK_CAP", 0);
+RCCL_PARAM(RxccArChunkMinBytes, "RXCC_AR_CHUNK_MIN_BYTES", 0);
+RCCL_PARAM(RxccArChunkMaxBytes, "RXCC_AR_CHUNK_MAX_BYTES", (1LL << 60));
+RCCL_PARAM(RxccArRingMinBytes, "RXCC_AR_RING_MIN_BYTES", (8 << 20));
+RCCL_PARAM(RxccArRingMaxBytes, "RXCC_AR_RING_MAX_BYTES", (32 << 20));
+RCCL_PARAM(RxccA2aWavePeers, "RXCC_A2A_WAVE_PEERS", 0);
+RCCL_PARAM(RxccA2aRoundOrder, "RXCC_A2A_ROUND_ORDER", 0);
+RCCL_PARAM(RxccA2aWaveMinBytes, "RXCC_A2A_WAVE_MIN_BYTES", 0);
+RCCL_PARAM(RxccA2aWaveMaxBytes, "RXCC_A2A_WAVE_MAX_BYTES", (1LL << 60));
+RCCL_PARAM(RxccScheduleReport, "RXCC_SCHEDULE_REPORT", 0);
+
+struct RxccSemanticPlanStats {
+  uint64_t plans=0, rounds=0, limited=0, reordered=0, compactPlans=0, compactRounds=0;
+  ~RxccSemanticPlanStats() {
+    if (rcclParamRxccScheduleReport() && plans)
+      fprintf(stderr,"RXCC_SEMANTIC_PLAN plans=%lu rounds=%lu limited=%lu reordered=%lu cap=%ld order=%ld\n",
+        plans,rounds,limited,reordered,rcclParamRxccA2aWavePeers(),rcclParamRxccA2aRoundOrder());
+    if (rcclParamRxccScheduleReport() && compactPlans)
+      fprintf(stderr,"RXCC_SEMANTIC_COMPACT compact_plans=%lu compact_rounds=%lu channels=%ld\n",
+        compactPlans,compactRounds,rcclParamRxccA2aCompactChannels());
+  }
+};
+static thread_local RxccSemanticPlanStats rxccSemanticPlanStats;
+RCCL_PARAM(Bw200AllReduceTreeEnable, "BW200_ALLREDUCE_TREE_ENABLE", 1);
+RCCL_PARAM(Bw200AllReduceTreeMinBytes, "BW200_ALLREDUCE_TREE_MIN_BYTES", (32 << 20));
+RCCL_PARAM(Bw200AllReduceTreeChannels, "BW200_ALLREDUCE_TREE_CHANNELS", 8);
+RCCL_PARAM(Bw200AllReduceTreeChannelMinBytes, "BW200_ALLREDUCE_TREE_CHANNEL_MIN_BYTES", (128 << 20));
+RCCL_PARAM(Bw200AllReduceTreeChannelMaxBytes, "BW200_ALLREDUCE_TREE_CHANNEL_MAX_BYTES", (512 << 20));
+RCCL_PARAM(Bw200P2pSmallChunkSize, "BW200_P2P_SMALL_CHUNK_SIZE", (1 << 14));
+RCCL_PARAM(Bw200P2pSmallChunkMinBytes, "BW200_P2P_SMALL_CHUNK_MIN_BYTES", (1 << 17));
+RCCL_PARAM(Bw200P2pChunkSize, "BW200_P2P_CHUNK_SIZE", (1 << 15));
+RCCL_PARAM(Bw200P2pChunkMinBytes, "BW200_P2P_CHUNK_MIN_BYTES", (1 << 19));
+RCCL_PARAM(Bw200P2pChunkThreshold, "BW200_P2P_CHUNK_THRESHOLD", (4 << 20));
 
 // Returns maximum kernel stack size of all CUDA kernels
 ncclResult_t ncclInitKernelsForDevice(int cudaArch, size_t* maxStackSize) {
@@ -860,16 +905,27 @@ NCCL_PARAM(P2pLLThreshold, "P2P_LL_THRESHOLD", 16384);
 RCCL_PARAM(P2pNetThreshold, "P2P_NET_THRESHOLD", 131072);
 NCCL_PARAM(ChunkSize, "CHUNK_SIZE", 0);
 
+// The device channel/part mapping requires a power of two and enough channels
+// for every configured part. A zero result preserves the native mapping.
+static int rxccA2aCompactCapacity(struct ncclComm* comm) {
+  int64_t requested=rcclParamRxccA2aCompactChannels();
+  if (!rcclParamRxccEnable() || comm->nNodes<=1 || requested<=0 ||
+      requested>=comm->p2pnChannels || (requested & (requested-1)) ||
+      requested<comm->p2pnChannelsPerPeer) return 0;
+  return int(requested);
+}
+
 // Put p2p op in plan assuming there is sizeof(ncclDevWorkBatch) in batch budget
 // and sizeof(ncclDevWorkP2p) in work budget. "sendRank" and "recvRank" must
 // match the corresponding values for this round of the p2p schedule (no -1's).
 // No-op's are encoded with a -1 size.
 static ncclResult_t addP2pToPlan(
     struct ncclComm* comm, struct ncclKernelPlan* plan,
-    int nChannelsMin, int nChannelsMax, int p2pRound,
+    int nChannelsMin, int nChannelsMax, int p2pRound, int effectiveP2pChannels,
     int sendRank, void* sendAddr, ssize_t sendBytes,
     int recvRank, void* recvAddr, ssize_t recvBytes,
-    uint64_t sendOpCount, uint64_t recvOpCount
+    uint64_t sendOpCount, uint64_t recvOpCount,
+    bool sendRxccAllToAll, bool recvRxccAllToAll
   ) {
   int connIndex[2] = {1, 1};
   bool selfSend = (sendRank == comm->rank);
@@ -890,7 +946,7 @@ static ncclResult_t addP2pToPlan(
   
   if (!selfSend) {
     for (int part=0; part < nChannelsMax; part++) {
-      int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, part, nChannelsMax, comm->nNodes);
+      int channelId = ncclP2pChannelForPart(effectiveP2pChannels, base, part, nChannelsMax, comm->nNodes);
       struct ncclChannelPeer** channelPeers = comm->channels[channelId].peers;
       for (int dir=0; dir <= 1; dir++) {
         int peerRank = dir ? sendRank : recvRank;
@@ -927,6 +983,33 @@ static ncclResult_t addP2pToPlan(
       // Tune chunk size for the network
       if (protocol[dir] == NCCL_PROTO_SIMPLE && bytes[dir] < stepSize[dir]) chunkSize[dir] /= 4;
       else if (bytes[dir] < 8*stepSize[dir]) chunkSize[dir] /= 2;
+      // Eight BW200 ranks sharing one NIC need finer interleaving for the
+      // small and medium per-peer messages generated by AllToAll collectives.
+      // Keep the generic path for tiny and large messages unchanged. The
+      // constant outer window is also a hot-path guard: excluded messages do
+      // not pay for parameter access, architecture matching, or env lookup.
+      if (protocol[dir] == NCCL_PROTO_SIMPLE && network[dir] &&
+          bytes[dir] >= (1 << 17) && bytes[dir] <= (4 << 20) &&
+          comm->nNodes >= 4 && comm->localRanks >= 8 &&
+          IsArchMatch(comm->topo->nodes[GPU].nodes[0].gpu.gcn, "gfx936")) {
+        int64_t bw200SmallChunk = rcclParamBw200P2pSmallChunkSize();
+        int64_t bw200SmallMinBytes = rcclParamBw200P2pSmallChunkMinBytes();
+        int64_t bw200Chunk = rcclParamBw200P2pChunkSize();
+        int64_t bw200MinBytes = rcclParamBw200P2pChunkMinBytes();
+        int64_t bw200Threshold = rcclParamBw200P2pChunkThreshold();
+        int64_t bw200TunedChunk = 0;
+        if (bw200SmallChunk > 0 && bw200SmallMinBytes > 0 &&
+            bytes[dir] >= bw200SmallMinBytes && bytes[dir] < bw200MinBytes) {
+          bw200TunedChunk = bw200SmallChunk;
+        } else if (bw200Chunk > 0 && bw200MinBytes > 0 &&
+                   bytes[dir] >= bw200MinBytes && bytes[dir] <= bw200Threshold) {
+          bw200TunedChunk = bw200Chunk;
+        }
+        if (bw200TunedChunk > 0 &&
+            ncclGetEnv("NCCL_P2P_NET_CHUNKSIZE") == nullptr) {
+          chunkSize[dir] = std::min(chunkSize[dir], (int)bw200TunedChunk);
+        }
+      }
     }
 
     chunkDataSize[dir] = chunkSize[dir];
@@ -965,7 +1048,7 @@ static ncclResult_t addP2pToPlan(
   plan->workBytes += sizeof(struct ncclDevWorkP2p);
 
   struct ncclDevWorkP2p* work = (struct ncclDevWorkP2p*)(workNode+1);
-  work->nP2pChannels = comm->p2pnChannels;
+  work->nP2pChannels = effectiveP2pChannels;
   work->channelBase = base;
   work->nSendChannels = nChannels[1];
   work->sendProtoLL = protoLL[1];
@@ -1000,13 +1083,15 @@ static ncclResult_t addP2pToPlan(
     op->chunkSize = chunkSize[dir];
     op->reg = registered[dir];
     op->connIndex = connIndex[dir];
+    op->rxccAllToAll = dir ? sendRxccAllToAll : recvRxccAllToAll;
+    op->rxccPeerBytes = op->rxccAllToAll && bytes[dir] > 0 ? bytes[dir] : 0;
     // The following are modified per channel part in addWorkToChannels():
     // op->buffer, op->nbytes, op->nsteps = ...;
   }
 
   nChannelsMax = std::max(nChannels[0], nChannels[1]);
   for (int part=0; part < nChannelsMax; part++) {
-    int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, part, comm->p2pnChannelsPerPeer, comm->nNodes);
+    int channelId = ncclP2pChannelForPart(effectiveP2pChannels, base, part, comm->p2pnChannelsPerPeer, comm->nNodes);
     plan->channelMask.masks[channelId/64] |= uint64_t(1)<<(channelId%64);
     // Add batch first.
     int funcIdx = ncclDevFuncId_P2p();
@@ -1040,6 +1125,7 @@ static ncclResult_t addP2pToPlan(
           proxyOps[dir].nsteps = divUp(partEnd-partBeg, chunkDataSize);
           proxyOps[dir].nbytes = std::min(partEnd-partBeg, chunkDataSize);
         }
+        proxyOps[dir].flowBytes = partEnd-partBeg;
         if (proxyOps[dir].protocol == NCCL_PROTO_LL) {
           proxyOps[dir].nbytes *= 2;
           proxyOps[dir].nbytes = roundUp(proxyOps[dir].nbytes, sizeof(union ncclLLFifoLine));
@@ -1069,11 +1155,58 @@ static int calcP2pChannelCount(size_t totalSize, int minChannels, int maxChannel
   return nChannels;
 }
 
+// Decide once from the complete launch group. Rechecking drained queues can
+// accidentally enable admission halfway through a grouped or mixed workload.
+static void rxccA2aSchedule(struct ncclComm* comm, int* cap, int* order, int* compactChannels) {
+  *cap=0; *order=0; *compactChannels=0;
+  const int nRanks=comm->nRanks;
+  if (!rcclParamRxccEnable() ||
+      (rcclParamRxccA2aWavePeers()<=0 && rcclParamRxccA2aRoundOrder()<=0 && rcclParamRxccA2aMidPeers()<=0 && rcclParamRxccA2aCompactChannels()<=0) ||
+      comm->nNodes<=1 || comm->nNodes*comm->maxLocalRanks!=nRanks ||
+      comm->planner.nTasksColl!=0 || comm->planner.nTasksP2p!=2*nRanks) return;
+  auto* peers=comm->planner.peers;
+  size_t peerBytes=0;
+  for (int rank=0; rank<nRanks; rank++) {
+    auto* send=ncclIntruQueueHead(&peers[rank].sendQueue);
+    auto* recv=ncclIntruQueueHead(&peers[rank].recvQueue);
+    if (!send || !recv || !send->rxccAllToAll || !recv->rxccAllToAll ||
+        send->next || recv->next) return;
+    if (rank==0) peerBytes=send->bytes;
+    if (send->bytes!=peerBytes || recv->bytes!=peerBytes) return;
+  }
+  // Decide from the full, uniform AllToAll group before any queues are drained.
+  // Both directions and every wave use the same channel mapping. Mixed groups
+  // and generic Send/Recv keep their original channels.
+  if (peerBytes>=size_t(std::max<int64_t>(0,rcclParamRxccA2aCompactMinBytes())) &&
+      peerBytes<=size_t(std::max<int64_t>(0,rcclParamRxccA2aCompactMaxBytes())))
+    *compactChannels=rxccA2aCompactCapacity(comm);
+  // A second bounded size region permits one communicator to handle both
+  // medium exchanges and large fan-in. The complete-group eligibility above
+  // remains mandatory; mixed or nonuniform groups retain native scheduling.
+  if (rcclParamRxccA2aMidPeers()>0 && rcclParamRxccA2aMidMaxBytes()>0 &&
+      peerBytes>=size_t(rcclParamRxccA2aMidMinBytes()) &&
+      peerBytes<=size_t(rcclParamRxccA2aMidMaxBytes())) {
+    *cap=std::min<int64_t>(nRanks,rcclParamRxccA2aMidPeers());
+    *order=std::max<int64_t>(0,std::min<int64_t>(3,rcclParamRxccA2aMidOrder()));
+    return;
+  }
+  if (peerBytes<size_t(rcclParamRxccA2aWaveMinBytes()) ||
+      peerBytes>size_t(rcclParamRxccA2aWaveMaxBytes())) return;
+  *cap=std::max<int64_t>(0,std::min<int64_t>(nRanks,rcclParamRxccA2aWavePeers()));
+  *order=std::max<int64_t>(0,std::min<int64_t>(3,rcclParamRxccA2aRoundOrder()));
+}
+
 static ncclResult_t scheduleP2pTasksToPlan(
-    struct ncclComm* comm, struct ncclKernelPlan* plan, struct ncclKernelPlanBudget* budget
+    struct ncclComm* comm, struct ncclKernelPlan* plan, struct ncclKernelPlanBudget* budget,
+    int waveCap, int roundOrder, int compactChannels
   ) {
   int nRanks = comm->nRanks;
   struct ncclKernelPlanner::Peer* peers = comm->planner.peers;
+  // Every wave in this launch uses the same eligibility and round permutation.
+  if (waveCap || roundOrder || compactChannels) rxccSemanticPlanStats.plans++;
+  if (compactChannels) rxccSemanticPlanStats.compactPlans++;
+  const int effectiveP2pChannels=compactChannels ? compactChannels : comm->p2pnChannels;
+  int admittedRounds=0;
 
   plan->threadPerBlock = std::max(plan->threadPerBlock, NCCL_MAX_NTHREADS);
   if (!plan->kernelSpecialized) {
@@ -1086,15 +1219,20 @@ static ncclResult_t scheduleP2pTasksToPlan(
   int nChannelsMax = comm->p2pnChannelsPerPeer;
   int nChannelsMin = nChannelsMax;
   // Try to use all channels, but one channel per operation.
-  while (nChannelsMin*nRanks > comm->p2pnChannels && nChannelsMin > 1) nChannelsMin /= 2;
+  while (nChannelsMin*nRanks > effectiveP2pChannels && nChannelsMin > 1) nChannelsMin /= 2;
 
   while (comm->planner.nTasksP2p != 0) {
-    for (int round=0; round < nRanks; round++) {
+    for (int index=0; index < nRanks; index++) {
+      int round=rxccA2aRound(index,nRanks,comm->maxLocalRanks,roundOrder);
       int sendRank = comm->p2pSchedule[round].sendRank;
       int recvRank = comm->p2pSchedule[round].recvRank;
       struct ncclTaskP2p* send = ncclIntruQueueHead(&peers[sendRank].sendQueue);
       struct ncclTaskP2p* recv = ncclIntruQueueHead(&peers[recvRank].recvQueue);
       if (send == nullptr && recv == nullptr) continue;
+      if (waveCap && admittedRounds>=waveCap) {
+        rxccSemanticPlanStats.limited++;
+        return ncclSuccess;
+      }
 
       if (sendRank == comm->rank) {
         if (send != nullptr && recv == nullptr) {
@@ -1121,8 +1259,9 @@ static ncclResult_t scheduleP2pTasksToPlan(
         if (!testBudget(budget, plan->nWorkBatches+nChannelsMax, plan->workBytes + sizeof(struct ncclDevWorkP2p))) {
           return ncclSuccess;
         }
-        NCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes,
-          send ? send->opCount : 0, recv ? recv->opCount : 0));
+        NCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, effectiveP2pChannels, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes,
+          send ? send->opCount : 0, recv ? recv->opCount : 0,
+          send && send->rxccAllToAll, recv && recv->rxccAllToAll));
         if (send != nullptr) {
           ncclIntruQueueDequeue(&peers[sendRank].sendQueue);
           comm->planner.nTasksP2p -= 1;
@@ -1131,6 +1270,12 @@ static ncclResult_t scheduleP2pTasksToPlan(
           ncclIntruQueueDequeue(&peers[recvRank].recvQueue);
           comm->planner.nTasksP2p -= 1;
         }
+      }
+      if (waveCap || roundOrder || compactChannels) {
+        if (compactChannels) rxccSemanticPlanStats.compactRounds++;
+        admittedRounds++;
+        rxccSemanticPlanStats.rounds++;
+        rxccSemanticPlanStats.reordered += round!=index;
       }
     }
   }
@@ -1354,12 +1499,14 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
   bool persistent = ncclCudaGraphValid(planner->capturingGraph);
   planner->persistent = persistent;
   int nPlans = 0;
+  int rxccWaveCap=0, rxccRoundOrder=0, rxccCompactChannels=0;
 
   // Poll for callbacks sent to us from other threads. Typically these free
   // resources from to our memory pools.
   NCCLCHECK(ncclCommPollCallbacks(comm, /*waitSome=*/false));
 
   if (planner->nTasksColl + planner->nTasksP2p != 0) {
+    rxccA2aSchedule(comm, &rxccWaveCap, &rxccRoundOrder, &rxccCompactChannels);
     do {
       memset(&planner->wipPlan, 0, sizeof(planner->wipPlan));
 
@@ -1385,7 +1532,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       }
       // And only drain p2p tasks once colls are depleted.
       if (planner->nTasksColl == 0 && planner->nTasksP2p != 0) {
-        NCCLCHECKGOTO(scheduleP2pTasksToPlan(comm, plan, &budget), result, failure);
+        NCCLCHECKGOTO(scheduleP2pTasksToPlan(comm, plan, &budget, rxccWaveCap, rxccRoundOrder, rxccCompactChannels), result, failure);
       }
       finishPlan(comm, plan);
       if (plan->workBytes != 0) {
@@ -1703,6 +1850,40 @@ static ncclResult_t topoGetAlgoInfo(
     info->protocol = backupProto;
     time = backupTime;
   }
+
+  // The generic model underestimates Tree/Simple on multi-node BW200 systems
+  // with eight local ranks sharing one NIC. Apply the measured platform rule
+  // only in automatic mode; explicit NCCL_ALGO/NCCL_PROTO always win.
+  bool bw200AutoAllReduce = info->func == ncclFuncAllReduce && comm->nNodes >= 4 &&
+      comm->localRanks >= 8 &&
+      IsArchMatch(comm->topo->nodes[GPU].nodes[0].gpu.gcn, "gfx936") &&
+      rcclParamBw200AllReduceTreeEnable() != 0 &&
+      rcclParamBw200AllReduceTreeMinBytes() > 0 &&
+      nBytes >= (size_t)rcclParamBw200AllReduceTreeMinBytes() &&
+      ncclGetEnv("NCCL_ALGO") == nullptr &&
+      ncclGetEnv("NCCL_PROTO") == nullptr;
+  if (bw200AutoAllReduce && table[NCCL_ALGO_TREE][NCCL_PROTO_SIMPLE] >= 0.0) {
+    info->algorithm = NCCL_ALGO_TREE;
+    info->protocol = NCCL_PROTO_SIMPLE;
+    time = table[NCCL_ALGO_TREE][NCCL_PROTO_SIMPLE];
+    if (comm->rank == 0) {
+      INFO(NCCL_TUNING, "BW200 AllReduce tuning: %ld Bytes -> Tree/Simple", nBytes);
+    }
+  }
+  // Measured profile for this BW200 deployment. Explicit user choices and
+  // external tuners win. This deterministic policy is separate from RXCC gates.
+  bool rxccRing = rcclParamRxccArPolicy() && rcclParamRxccEnable() &&
+      info->func == ncclFuncAllReduce && comm->nNodes >= 4 && comm->localRanks >= 8 &&
+      IsArchMatch(comm->topo->nodes[GPU].nodes[0].gpu.gcn, "gfx936") &&
+      comm->tuner == nullptr && ncclGetEnv("NCCL_ALGO") == nullptr && ncclGetEnv("NCCL_PROTO") == nullptr &&
+      rcclParamRxccArRingMinBytes() > 0 && nBytes >= (size_t)rcclParamRxccArRingMinBytes() &&
+      nBytes <= (size_t)rcclParamRxccArRingMaxBytes();
+  if (rxccRing && table[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE] >= 0.0) {
+    info->algorithm = NCCL_ALGO_RING;
+    info->protocol = NCCL_PROTO_SIMPLE;
+    time = table[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE];
+    if (comm->rank == 0) INFO(NCCL_TUNING, "RXCC profile: %ld Bytes -> Ring/Simple", nBytes);
+  }
   if (comm->rank == 0) INFO(NCCL_TUNING, "%ld Bytes -> Algo %d proto %d time %f", nBytes, info->algorithm, info->protocol, time);
   if (simInfo) simInfo->estimatedTime = time;
   TRACE(NCCL_COLL, "%ld Bytes -> Algo %d proto %d time %f", nBytes, info->algorithm, info->protocol, time);
@@ -1775,7 +1956,36 @@ static ncclResult_t topoGetAlgoInfo(
   } else {
     info->nMaxChannels = nc;
   }
+  // The 256 MiB region is sensitive to excess Tree concurrency when eight
+  // local ranks share one 400 Gb/s NIC. Eight channels were the stable peak;
+  // leave explicit CTA settings untouched for operator control.
+  int64_t bw200TreeChannels = rcclParamBw200AllReduceTreeChannels();
+  int64_t bw200TreeChannelMinBytes = rcclParamBw200AllReduceTreeChannelMinBytes();
+  int64_t bw200TreeChannelMaxBytes = rcclParamBw200AllReduceTreeChannelMaxBytes();
+  if (bw200AutoAllReduce && info->algorithm == NCCL_ALGO_TREE &&
+      info->protocol == NCCL_PROTO_SIMPLE && bw200TreeChannels > 0 &&
+      bw200TreeChannelMinBytes > 0 && bw200TreeChannelMaxBytes > 0 &&
+      nBytes >= (size_t)bw200TreeChannelMinBytes &&
+      nBytes <= (size_t)bw200TreeChannelMaxBytes &&
+      ncclGetEnv("NCCL_MIN_CTAS") == nullptr &&
+      ncclGetEnv("NCCL_MAX_CTAS") == nullptr) {
+    info->nMaxChannels = std::max(comm->config.minCTAs,
+        std::min(comm->config.maxCTAs,
+        std::min(comm->nChannels, (int)bw200TreeChannels)));
+    if (comm->rank == 0) {
+      INFO(NCCL_TUNING, "BW200 AllReduce tuning: %ld Bytes -> %d Tree channels",
+           nBytes, info->nMaxChannels);
+    }
+  }
   if (info->algorithm == NCCL_ALGO_TREE) nt = NCCL_MAX_NTHREADS; // Tree now uses all threads always.
+  // LL's split tree needs at least one warp in each direction. Keep Simple
+  // and other architectures on their existing path; this knob is explicit opt-in.
+  const int64_t llThreads=rcclParamRxccArLlThreads();
+  if (llThreads>=2*WARP_SIZE && llThreads<=NCCL_MAX_NTHREADS && llThreads%WARP_SIZE==0 &&
+      info->func==ncclFuncAllReduce && info->algorithm==NCCL_ALGO_TREE &&
+      info->protocol==NCCL_PROTO_LL && comm->nNodes>1 &&
+      IsArchMatch(comm->topo->nodes[GPU].nodes[0].gpu.gcn, "gfx936") &&
+      nBytes<=size_t(std::max<int64_t>(0,rcclParamRxccArLlThreadsMaxBytes()))) nt=llThreads;
   info->nWarps = nt/WARP_SIZE;
   return ncclSuccess;
 }
@@ -1940,6 +2150,19 @@ static ncclResult_t calcCollChunking(
     while (nBytes / (nChannels*chunkSize) < nstepsLL128*16/ppn && chunkSize > 32768) chunkSize /= 2;
   }
 
+  // Experimental message-aware cap. Work descriptors and proxy loop counts
+  // are derived from the same aligned chunk; buffers and credit indices stay
+  // native. This is deliberately separate from receiver admission.
+  int64_t rxccChunkCap = rcclParamRxccArChunkCap();
+  uint64_t rxccCollectiveBytes = info->count * ncclTypeSize(info->datatype);
+  if (rxccChunkCap > 0 && info->func == ncclFuncAllReduce &&
+      info->protocol == NCCL_PROTO_SIMPLE && comm->nNodes > 1 &&
+      IsArchMatch(comm->topo->nodes[GPU].nodes[0].gpu.gcn, "gfx936") &&
+      rxccCollectiveBytes >= (uint64_t)std::max<int64_t>(0, rcclParamRxccArChunkMinBytes()) &&
+      rxccCollectiveBytes <= (uint64_t)std::max<int64_t>(0, rcclParamRxccArChunkMaxBytes())) {
+    chunkSize = (int)std::max<int64_t>(grainSize, std::min<int64_t>(chunkSize, rxccChunkCap));
+  }
+
   // Compute directFlags of work struct.
   if (info->algorithm == NCCL_ALGO_COLLNET_DIRECT) {
     // Set direct direction for broadcast-gather (read or write)
@@ -1953,7 +2176,12 @@ static ncclResult_t calcCollChunking(
   chunkSize = chunkSize / grainSize * grainSize; // align chunkSize to multiple grainSize
   int nLoops = (int)DIVUP(nBytes, size_t(nChannels)*nchunksPerLoop*chunkSize);
   memset(proxyOp, 0, sizeof(*proxyOp));
+  proxyOp->flowBytes = nBytes;
+  // Keep the original collective demand, before channel partitioning.
+  proxyOp->rxccPeerBytes = info->func == ncclFuncAllReduce ? info->count*ncclTypeSize(info->datatype) : 0;
   proxyOp->nsteps = nstepsPerLoop * nLoops * chunkSteps;
+  proxyOp->rxccArPhaseSteps = info->func == ncclFuncAllReduce &&
+    pattern == ncclPatternRingTwice ? (comm->nRanks-1)*chunkSteps : 0;
   proxyOp->sliceSteps = sliceSteps;
   proxyOp->chunkSteps = chunkSteps;
   proxyOp->chunkSize = chunkSize;
@@ -2117,6 +2345,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     p2p->buff = (void*)info->recvbuff;
     p2p->bytes = nBytes;
     p2p->opCount = comm->opCount;
+    p2p->rxccAllToAll = ncclRxccAllToAll;
     ncclIntruQueueEnqueue(
       isSendNotRecv ? &planner->peers[peer].sendQueue : &planner->peers[peer].recvQueue,
       p2p);
@@ -2132,8 +2361,14 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
           round += 1;
         }
         uint8_t base = ncclP2pChannelBaseForRound(comm, round);
+        // Preconnect both mappings when this peer is first seen, independently
+        // of that first call's size or type. A later eligible AllToAll can then
+        // switch channels without touching live connections or communicator state.
+        int compactCapacity=rxccA2aCompactCapacity(comm);
+        int channelMappings[2]={comm->p2pnChannels,compactCapacity};
+        for (int mapping=0; mapping<(compactCapacity ? 2 : 1); mapping++) {
         for (int c=0; c < comm->p2pnChannelsPerPeer; c++) {
-          int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, c, comm->p2pnChannelsPerPeer, comm->nNodes);
+          int channelId = ncclP2pChannelForPart(channelMappings[mapping], base, c, comm->p2pnChannelsPerPeer, comm->nNodes);
           if (isSendNotRecv) {
             if (comm->channels[channelId].peers[peer]->send[1].connected == 0) { // P2P uses only 1 connector
               //comm->connectSend[peer] |= (1UL<<channelId);
@@ -2157,6 +2392,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
               ncclGroupCommPreconnect(comm);
             }
           }
+        }
         }
       }
     }

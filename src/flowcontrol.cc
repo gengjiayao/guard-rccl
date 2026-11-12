@@ -24,6 +24,7 @@ NCCL_PARAM(RecvFlowControlProactiveRelease, "RECV_FC_PROACTIVE_RELEASE", 0);
 NCCL_PARAM(RecvFlowControlBaseRttUs, "RECV_FC_BASE_RTT_US", 22);
 NCCL_PARAM(RecvFlowControlRateHysteresisPct, "RECV_FC_RATE_HYSTERESIS_PCT", 2);
 NCCL_PARAM(RecvFlowControlQuotaRttMultiplier, "RECV_FC_QUOTA_RTT_MULTIPLIER", 8);
+NCCL_PARAM(RecvFlowControlMinSenders, "RECV_FC_MIN_SENDERS", 2);
 
 static constexpr double kEwmaOldWeight = 0.125;
 static constexpr double kMinRateUpdateDelta = 16.0 * 1024.0 * 1024.0;
@@ -140,6 +141,10 @@ static void recalculateNetDev(struct ncclRecvFlowControl* fc, int netDev) {
 
   int senders = activeSendersOnNetDev(fc, netDev);
   if (senders == 0) return;
+  // One sender cannot create receiver incast. Keep it registered so the
+  // receiver can activate pacing as soon as a competitor arrives, while the
+  // sender runs on the bypass fast path in the uncontended case.
+  bool bypass = fc->maxConcurrent == 0 && senders < fc->minSenders;
   double senderRate = bandwidthForNetDev(fc, netDev) / (double)senders;
   int64_t hysteresisPct = ncclParamRecvFlowControlRateHysteresisPct();
   if (hysteresisPct < 0) hysteresisPct = 0;
@@ -150,12 +155,21 @@ static void recalculateNetDev(struct ncclRecvFlowControl* fc, int netDev) {
     int senderFlows = activeFlowsForSender(fc, netDev, flow->senderRank);
     double fairRate = senderRate / (double)std::max(senderFlows, 1);
     bool newlyActive = flow->authorizedRate < 0.0;
+    if (bypass) {
+      if (newlyActive || !flow->bypass) {
+        flow->authorizedRate = bandwidthForNetDev(fc, netDev);
+        flow->bypass = true;
+        notifyFlow(fc, flow, NCCL_FC_FLOW_BYPASS);
+      }
+      continue;
+    }
     double updateDelta =
         std::max(kMinRateUpdateDelta,
                  std::fabs(fairRate) * (double)hysteresisPct / 100.0);
-    if (newlyActive ||
+    if (newlyActive || flow->bypass ||
         std::fabs(flow->authorizedRate - fairRate) > updateDelta) {
       flow->authorizedRate = fairRate;
+      flow->bypass = false;
       if (newlyActive) flow->remainingQuota = quotaForRate(fc, fairRate);
       notifyFlow(fc, flow, NCCL_FC_RATE_UPDATE);
     }
@@ -192,6 +206,7 @@ static int promotePending(struct ncclRecvFlowControl* fc, int netDev) {
   flow->state = NCCL_FLOW_ACTIVE;
   flow->remainingQuota = fc->quotaPerRound;
   flow->authorizedRate = -1.0; // Force an UPDATE after promotion.
+  flow->bypass = false;
   fc->numPending--;
   fc->numActive++;
   INFO(NCCL_NET,
@@ -232,6 +247,7 @@ static void proactiveRelease(struct ncclRecvFlowControl* fc, int index) {
   flow->proactiveReleased = true;
   fc->numActive--;
   flow->authorizedRate = bandwidthForNetDev(fc, oldNetDev);
+  flow->bypass = true;
   notifyFlow(fc, flow, NCCL_FC_FLOW_BYPASS);
 
   INFO(NCCL_NET,
@@ -246,6 +262,7 @@ static void rotateActive(struct ncclRecvFlowControl* fc, int index) {
   int oldNetDev = flow->netDev;
   flow->state = NCCL_FLOW_PENDING;
   flow->authorizedRate = 0.0;
+  flow->bypass = false;
   flow->arrivalOrder = fc->nextArrivalOrder++;
   fc->numActive--;
   fc->numPending++;
@@ -276,6 +293,8 @@ ncclResult_t ncclFlowControlInit(struct ncclRecvFlowControl* fc, int tpRank,
   fc->rankShare = configuredRankShare > 0
                       ? (int)configuredRankShare
                       : (localRankShare > 0 ? localRankShare : 1);
+  int64_t minSenders = ncclParamRecvFlowControlMinSenders();
+  fc->minSenders = minSenders > 1 ? (int)minSenders : 1;
 
   int64_t bandwidthGBs = ncclParamRecvFlowControlBandwidthGBs();
   fc->bandwidthFromEnv = bandwidthGBs > 0;
@@ -301,9 +320,9 @@ ncclResult_t ncclFlowControlInit(struct ncclRecvFlowControl* fc, int tpRank,
 
   if (fc->enabled) {
     INFO(NCCL_NET,
-         "FlowControl rank %d enabled: bandwidth=%s, rankShare=%d, maxConcurrent=%d, quota=%ld MiB, bdp=%ld, proactive=%d",
+         "FlowControl rank %d enabled: bandwidth=%s, rankShare=%d, minSenders=%d, maxConcurrent=%d, quota=%ld MiB, bdp=%ld, proactive=%d",
          fc->tpRank, fc->bandwidthFromEnv ? "environment" : "NIC discovery",
-         fc->rankShare, fc->maxConcurrent,
+         fc->rankShare, fc->minSenders, fc->maxConcurrent,
          (long)(fc->quotaPerRound / (1024 * 1024)), (long)fc->bdpBytes,
          fc->proactiveRelease ? 1 : 0);
   }
@@ -394,6 +413,7 @@ ncclResult_t ncclFlowControlAddFlow(struct ncclRecvFlowControl* fc, void* route,
   if (fc->bdpBytes > 0 && totalBytes > 0 && totalBytes <= fc->bdpBytes) {
     flow->state = NCCL_FLOW_OFFLOAD;
     flow->authorizedRate = bandwidthForNetDev(fc, netDev);
+    flow->bypass = true;
     notifyFlow(fc, flow, NCCL_FC_FLOW_BYPASS);
   } else if (fc->maxConcurrent == 0 ||
              activeOnNetDev(fc, netDev) < fc->maxConcurrent) {
@@ -424,6 +444,9 @@ ncclResult_t ncclFlowControlReportProgress(
   if (fc == nullptr || !fc->enabled || additionalBytes <= 0) {
     return ncclSuccess;
   }
+  // Progress accounting only drives DRR rotation or early release. Avoid a
+  // mutex and flow-table scan for every receive in the common configuration.
+  if (fc->maxConcurrent == 0 && !fc->proactiveRelease) return ncclSuccess;
   std::lock_guard<std::mutex> lock(fc->mutex);
 
   for (int i = 0; i < NCCL_FC_MAX_FLOWS; i++) {

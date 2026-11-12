@@ -485,6 +485,7 @@ set(SRC_FILES
   src/include/param.h
   src/include/profiler.h
   src/include/flowcontrol.h
+  src/include/rxcc_budget.h
   src/include/proxy.h
   src/include/rccl_vars.h
   src/include/register.h

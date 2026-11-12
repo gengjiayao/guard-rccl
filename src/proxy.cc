@@ -16,6 +16,8 @@
 #include "timer.h"
 #include "transport.h"
 #include "flowcontrol.h"
+#include "rxcc_semantic.h"
+#include <algorithm>
 
 #include <sys/syscall.h>
 #include <assert.h>
@@ -373,9 +375,15 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   sub->channelId = op->channelId;
   sub->nsteps = op->nsteps;
   sub->nbytes = op->nbytes;
+  sub->flowBytes = op->flowBytes;
   sub->offset = 0;
   sub->peer = op->root;
   sub->fcTracked = false;
+  sub->rxccAllToAll = (op->pattern == ncclPatternSend || op->pattern == ncclPatternRecv) && op->rxccAllToAll;
+  sub->rxccArStage = op->coll == ncclFuncAllReduce ? op->rxccArStage : 0;
+  sub->rxccArPhaseSteps = op->coll == ncclFuncAllReduce ? op->rxccArPhaseSteps : 0;
+  sub->rxccPeerBytes = (sub->rxccAllToAll || op->coll == ncclFuncAllReduce) ? op->rxccPeerBytes : 0;
+  memset(sub->rxccReserved, 0, sizeof(sub->rxccReserved));
   sub->reg = op->reg;
   sub->sendMhandle = op->sendMhandle;
   sub->recvMhandle = op->recvMhandle;
@@ -581,19 +589,24 @@ ncclResult_t ncclProxySaveOp(struct ncclComm* comm, struct ncclProxyOp* op, bool
   case ncclPatternTreeUp:
   case ncclPatternTreeDown:
   case ncclPatternTreeUpDown: {
+      // Save direction on each sub-operation. Keep the original pattern so
+      // algorithm selection, transport matching and existing controls agree.
+      ncclProxyOp stageOp = *op;
       if (op->pattern != ncclPatternTreeDown) { // Tree up
+        stageOp.rxccArStage = op->coll == ncclFuncAllReduce ? 1 : 0;
         struct ncclTree* tree = &channel->tree;
         for (int i=0; i<NCCL_MAX_TREE_ARITY; i++) {
-          NCCLCHECK(SaveProxy(comm, channel, proxyRecv, tree->down[i], op, 0, justInquire));
+          NCCLCHECK(SaveProxy(comm, channel, proxyRecv, tree->down[i], &stageOp, 0, justInquire));
         }
-        NCCLCHECK(SaveProxy(comm, channel, proxySend, tree->up, op, 0, justInquire));
+        NCCLCHECK(SaveProxy(comm, channel, proxySend, tree->up, &stageOp, 0, justInquire));
       }
       if (op->pattern != ncclPatternTreeUp) { // Tree down
+        stageOp.rxccArStage = op->coll == ncclFuncAllReduce ? 2 : 0;
         struct ncclTree* tree = &channel->tree;
         for (int i=0; i< NCCL_MAX_TREE_ARITY; i++) {
-          NCCLCHECK(SaveProxy(comm, channel, proxySend, tree->down[i], op, 0, justInquire));
+          NCCLCHECK(SaveProxy(comm, channel, proxySend, tree->down[i], &stageOp, 0, justInquire));
         }
-        NCCLCHECK(SaveProxy(comm, channel, proxyRecv, tree->up, op, 0, justInquire));
+        NCCLCHECK(SaveProxy(comm, channel, proxyRecv, tree->up, &stageOp, 0, justInquire));
       }
     } break;
   case ncclPatternCollnetChain: {
@@ -658,14 +671,136 @@ static ncclResult_t removeOp(struct ncclProxyProgressState* state, struct ncclPr
   return ncclSuccess;
 }
 
+RCCL_PARAM_DECLARE(RxccEnable);
+RCCL_PARAM_DECLARE(RxccScheduleReport);
+RCCL_PARAM(RxccArServiceMode, "RXCC_AR_SERVICE_MODE", 0);
+RCCL_PARAM(RxccArServiceBurst, "RXCC_AR_SERVICE_BURST", 4);
+RCCL_PARAM(RxccArServiceTailSlices, "RXCC_AR_SERVICE_TAIL_SLICES", 2);
+RCCL_PARAM(RxccArServiceDirection, "RXCC_AR_SERVICE_DIRECTION", 0);
+RCCL_PARAM(RxccArOrderMode, "RXCC_AR_ORDER_MODE", 0);
+RCCL_PARAM(RxccArOrderTailSlices, "RXCC_AR_ORDER_TAIL_SLICES", 2);
+
+struct RxccSemanticOrderStats {
+  uint64_t cycles=0, reordered=0, operations=0, tail=0;
+  ~RxccSemanticOrderStats() {
+    if (rcclParamRxccScheduleReport() && cycles)
+      fprintf(stderr,"RXCC_SEMANTIC_ORDER order_cycles=%lu reordered_cycles=%lu ordered_operations=%lu ordered_tail=%lu mode=%ld tail_slices=%ld\n",
+        cycles,reordered,operations,tail,rcclParamRxccArOrderMode(),rcclParamRxccArOrderTailSlices());
+  }
+};
+static thread_local RxccSemanticOrderStats rxccSemanticOrderStats;
+
+// Stable partition of independent active connections. nextPeer retains each
+// connection's FIFO chain. No work is skipped or serviced more than once.
+static void rxccOrderActive(struct ncclProxyProgressState* state, int mode) {
+  ncclProxyArgs *heads[7]={}, *tails[7]={};
+  int previous=-1;
+  bool reordered=false, eligible=false;
+  for (auto* op=state->active; op;) {
+    auto* next=op->next;
+    int key=6;
+    const int send=op->send ? 1 : 0;
+    if (op->coll==ncclFuncAllReduce && op->protocol==NCCL_PROTO_SIMPLE &&
+        (op->pattern==ncclPatternTreeUpDown || op->pattern==ncclPatternRingTwice)) {
+      for (int s=0;s<op->nsubs;s++) {
+        auto* sub=op->subs+s;
+        bool ready=op->state==ncclProxyOpReady;
+        if (sub->reg || (!ready && sub->done>=uint64_t(sub->nsteps))) continue;
+        int stage=rxccArStageAt(sub->rxccArStage,sub->rxccArPhaseSteps,
+          ready ? 0 : op->send ? sub->transmitted : sub->received);
+        bool tail=!ready && sub->nsteps-sub->done<=
+          uint64_t(std::max<int64_t>(1,rcclParamRxccArOrderTailSlices()))*op->sliceSteps;
+        int k=6;
+        if (mode==1) k=send; // Receive-before-send control, no stage priority.
+        if (mode==2 && stage) k=2*(stage-1)+send;
+        if (mode==3) k=(tail?0:2)+send;
+        if (mode==4 && stage) k=tail?send:2+2*(stage-1)+send;
+        if (mode==5 && stage) k=2*(2-stage)+send;
+        key=std::min(key,k);
+        if (tail && (mode==3 || mode==4)) rxccSemanticOrderStats.tail++;
+      }
+    }
+    eligible |= key<6;
+    reordered |= previous>key;
+    previous=key;
+    rxccSemanticOrderStats.operations+=key<6;
+    if (tails[key]) tails[key]->next=op;
+    else heads[key]=op;
+    tails[key]=op;
+    op->next=nullptr;
+    op=next;
+  }
+  ncclProxyArgs* last=nullptr;
+  for (int key=0;key<7;key++) if (heads[key]) {
+    if (last) last->next=heads[key];
+    else state->active=heads[key];
+    last=tails[key];
+  }
+  rxccSemanticOrderStats.cycles+=eligible;
+  rxccSemanticOrderStats.reordered+=reordered;
+}
+
+struct RxccSemanticServiceStats {
+  uint64_t visits=0, extra=0, productive=0, tail=0, reduce=0, gather=0;
+  ~RxccSemanticServiceStats() {
+    if (rcclParamRxccScheduleReport() && visits)
+      fprintf(stderr,"RXCC_SEMANTIC_SERVICE priority_visits=%lu extra_service=%lu productive_service=%lu tail_service=%lu reduce_service=%lu gather_service=%lu mode=%ld burst=%ld direction=%ld\n",
+        visits,extra,productive,tail,reduce,gather,rcclParamRxccArServiceMode(),
+        rcclParamRxccArServiceBurst(),rcclParamRxccArServiceDirection());
+  }
+};
+static thread_local RxccSemanticServiceStats rxccSemanticServiceStats;
+
 static ncclResult_t progressOps(struct ncclProxyState* proxyState, struct ncclProxyProgressState* state, struct ncclProxyArgs* opStart, int* idle) {
+  const int orderMode=rcclParamRxccEnable() ? rcclParamRxccArOrderMode() : 0;
+  if (orderMode>=1 && orderMode<=5 && opStart==state->active) {
+    rxccOrderActive(state,orderMode);
+    opStart=state->active;
+  }
   struct ncclProxyArgs* prevOp = NULL;
   struct ncclProxyArgs* op = opStart;
+  const int serviceMode=rcclParamRxccEnable() ? rcclParamRxccArServiceMode() : 0;
   while (op) {
     op->retry_total++;
     if (op->state == ncclProxyOpNone) return ncclInternalError;
     TIME_START(0); TIME_START(1);
     NCCLCHECK(op->progress(proxyState, op));
+    int wasIdle=op->idle;
+    // Every active op gets its normal visit. Only productive, semantically
+    // critical AllReduce work may consume a bounded number of extra visits.
+    // Stop at idle, completion, or phase boundary, preserving per-connection
+    // FIFO order and avoiding a busy wait that starves the other operations.
+    const int direction=serviceMode ? rcclParamRxccArServiceDirection() : 0;
+    if (serviceMode && op->coll==ncclFuncAllReduce && op->protocol==NCCL_PROTO_SIMPLE &&
+        (op->pattern==ncclPatternTreeUpDown || op->pattern==ncclPatternRingTwice) &&
+        (direction==0 || (direction==1 && !op->send) || (direction==2 && op->send))) {
+      const int burst=std::max<int64_t>(1,std::min<int64_t>(8,rcclParamRxccArServiceBurst()));
+      for (int pass=1; pass<burst && op->state==ncclProxyOpProgress && !op->idle; pass++) {
+        bool priority=false, tail=false;
+        int stage=0;
+        for (int s=0; s<op->nsubs; s++) {
+          auto* sub=op->subs+s;
+          if (sub->done>=uint64_t(sub->nsteps) || sub->reg) continue;
+          const bool subTail=sub->nsteps-sub->done<=
+            uint64_t(std::max<int64_t>(1,rcclParamRxccArServiceTailSlices()))*op->sliceSteps;
+          const int subStage=rxccArStageAt(sub->rxccArStage,sub->rxccArPhaseSteps,
+            op->send ? sub->transmitted : sub->received);
+          if (rxccArServicePriority(serviceMode,subStage,subTail)) {
+            priority=true;tail|=subTail;stage=subStage;break;
+          }
+        }
+        if (!priority) break;
+        if (pass==1) rxccSemanticServiceStats.visits++;
+        rxccSemanticServiceStats.extra++;
+        rxccSemanticServiceStats.tail+=tail;
+        rxccSemanticServiceStats.reduce+=stage==1;
+        rxccSemanticServiceStats.gather+=stage==2;
+        NCCLCHECK(op->progress(proxyState, op));
+        wasIdle &= op->idle;
+        rxccSemanticServiceStats.productive+=!op->idle;
+      }
+    }
+    op->idle=wasIdle;
     if (op->idle) { TIME_STOP(1); TIME_CANCEL(0); } else { TIME_CANCEL(1); TIME_STOP(0); }
     *idle &= op->idle;
     if (op->state == ncclProxyOpNone) {
@@ -814,6 +949,7 @@ static int setProxyThreadContext(struct ncclProxyState* proxyState) {
 // Set to SIGUSR1 or SIGUSR2 to help debug proxy state during hangs
 NCCL_PARAM(ProxyDumpSignal, "PROXY_DUMP_SIGNAL", -1);
 NCCL_PARAM(ProgressAppendOpFreq, "PROGRESS_APPENDOP_FREQ", 8);
+RCCL_PARAM(RxccProxyActiveSpin, "RXCC_PROXY_ACTIVE_SPIN", 0);
 
 void* ncclProxyProgress(void *proxyState_) {
   struct ncclProxyState* proxyState = (struct ncclProxyState*)proxyState_;
@@ -840,6 +976,9 @@ void* ncclProxyProgress(void *proxyState_) {
    * ncclParamProgressAppendOpFreq(). If they are equal, we will append proxy ops. This will decrease the
    * frequency of calling ncclProxyGetPostedOps() and reduce the perf impact. */
   int proxyOpAppendCounter = 0;
+  const int activeSpin = std::max<int64_t>(0, std::min<int64_t>(256, rcclParamRxccProxyActiveSpin()));
+  unsigned activeSkips = 0;
+  uint64_t skippedYields = 0, actualYields = 0;
   struct ncclProxyArgs profArgs; // Only used for profiling purposes
   while ((state->stop == 0 || (state->stop == 1 && state->active)) &&
          __atomic_load_n(proxyState->abortFlag, __ATOMIC_ACQUIRE) == 0) {
@@ -864,11 +1003,21 @@ void* ncclProxyProgress(void *proxyState_) {
         INFO(NCCL_ALL,"%s:%d -> %d [Progress Thread]", __FILE__, __LINE__, ret);
       }
       if (added == 0) {
-        sched_yield(); // No request progressed. Let others run.
+        // Bound busy polling to active work; an empty communicator retains its
+        // normal blocking/yield behavior. Never skip abort or stop checks.
+        if (state->active && activeSpin && activeSkips++ < (unsigned)activeSpin) {
+          skippedYields++;
+        } else {
+          activeSkips = 0;
+          actualYields++;
+          sched_yield();
+        }
       }
     }
     lastIdle = idle;
   }
+  if (activeSpin && rcclParamRxccScheduleReport())
+    fprintf(stderr, "RXCC_SPIN skipped=%lu yielded=%lu cap=%d\n", skippedYields, actualYields, activeSpin);
   return NULL;
 }
 

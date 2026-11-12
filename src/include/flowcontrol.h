@@ -61,6 +61,7 @@ struct ncclFlowEntry {
   double estimatedRate;
   uint64_t lastProgressNs;
   bool proactiveReleased;
+  bool bypass;
 };
 
 struct ncclRecvFlowControl {
@@ -77,6 +78,7 @@ struct ncclRecvFlowControl {
   double configuredBandwidth;
   double fallbackBandwidth;
   int rankShare;
+  int minSenders;
   int numNics;
   int nicDev[NCCL_FC_MAX_NICS];
   double nicBandwidth[NCCL_FC_MAX_NICS];

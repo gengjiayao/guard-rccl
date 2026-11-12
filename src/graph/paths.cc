@@ -391,6 +391,18 @@ ncclResult_t ncclTopoCheckGdr(struct ncclTopoSystem* system, int64_t busId, int6
     int gdrReadParam = ncclParamNetGdrRead();
     if (gdrReadParam == 0) return ncclSuccess;
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    // Conservative compatibility default for the BW200 deployment. With
+    // gfx936 / DTK 26.04, shared send buffers can deliver another peer's
+    // payload under multi-node AllToAll. Host staging passes the 64-rank
+    // regression. This is a safety fallback, not a driver/GDR repair.
+    // Keep receive GDR unchanged and honor an explicit diagnostic opt-in.
+    if (IsArchMatch(gpu->gpu.gcn, "gfx936")) {
+      if (gdrReadParam < 0) {
+        INFO(NCCL_NET, "BW200 safety fallback: disabling GDR send for GPU %lx (%s); receive GDR unchanged", busId, gpu->gpu.gcn);
+        return ncclSuccess;
+      }
+      WARN("Explicit NCCL_NET_GDR_READ=%d bypasses the gfx936 safety fallback; shared-buffer AllToAll may corrupt data on BW200/DTK 26.04", gdrReadParam);
+    }
 #else
     // Disable GDR Reads pre-Ampere when we have other PCI flows
     if (gdrReadParam < 0 && gpu->gpu.cudaCompCap < 80) {
